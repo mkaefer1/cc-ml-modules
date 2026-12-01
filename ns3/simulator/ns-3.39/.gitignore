@@ -1,0 +1,6 @@
+build/*
+cmake-cache/
+data_out/*
+mix/*
+examples/PowerTCP/burst/*
+examples/PowerTCP/results_burst/*

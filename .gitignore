@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[oc]
+*.egg-info
+
+# Virtual environment
+.venv
+
+# Training and conversion outputs (models, ONNX, generated HLS projects)
+out/
+
+# Type checker cache
+.mypy_cache/
