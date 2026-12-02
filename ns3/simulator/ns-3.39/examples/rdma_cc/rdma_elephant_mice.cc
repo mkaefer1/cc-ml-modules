@@ -47,6 +47,7 @@
 #include <ns3/rdma-hw.h>
 #include <ns3/switch-node.h>
 #include "ns3/qbb-header.h"
+#include "rdma-scenario-common.h"
 
 using namespace ns3;
 using namespace std;
@@ -63,22 +64,17 @@ const uint32_t N_MICE_FLOWS         = 5;          // number of small flows per w
 const uint32_t N_MICE_WAVES         = 4;          // number of mice waves
 const uint32_t PACKET_PAYLOAD       = 4096;       // bytes per RDMA packet 
 const double   PAUSE_TIME           = 5;          // PFC pause quantum (µs)
-const double   SIM_STOP_S           = 0.1;        // simulation duration (s)
+ double   SIM_STOP_S           = 0.1;        // simulation duration (s)
 const uint64_t ELEPHANT_SIZE_BYTES  = 100000000;  
 const uint64_t MICE_SIZE_BYTES      = 5000000;    // 5 MB per mouse (short-lived)
 const double   MICE_ARRIVAL_INTERVAL = 0.004;      // mice arrival interval (s)
 
 // DCQCN knobs
-const double   ALPHA_RESUME    = 55;
-const double   RP_TIMER        = 20;         // µs
-const double   EWMA_GAIN       = 1.0 / 16;
-const uint32_t FAST_RECOV      = 5;
-const double   RATE_DEC_INTV   = 4;
 
 // ECN thresholds for 100 Gbps links
-const uint32_t KMIN_100G       = 50;         // KB
-const uint32_t KMAX_100G       = 250;       // KB
-const double   PMAX_100G       = 0.5;
+ uint32_t KMIN_100G       = 50;         // KB
+ uint32_t KMAX_100G       = 250;       // KB
+ double   PMAX_100G       = 0.5;
 const uint32_t SWITCH_BUF_MB   = 20;        // large buffer → no loss, pure DCQCN
 
 // Output files
@@ -420,6 +416,7 @@ void ScheduleMiceWave(uint32_t wave_num)
 // ---------------------------------------------------------------------------
 int main(int argc, char *argv[])
 {
+    ParseScenarioArgs(argc, argv);
     
     // -----------------------------------------------------------------------
     // Output directory setup
@@ -437,7 +434,7 @@ int main(int argc, char *argv[])
     cc_mode_name += "/staggered";
     #endif
     // build directory path
-    BASE_DIR = "data_out/" + scenario_name + "/" + cc_mode_name;
+    BASE_DIR = ScenarioBaseDir("data_out/" + scenario_name + "/" + cc_mode_name);
 
     // create directories
     std::string cmd = "mkdir -p " + BASE_DIR;
@@ -483,7 +480,7 @@ int main(int argc, char *argv[])
     // -----------------------------------------------------------------------
     QbbHelper qbb;
     qbb.SetDeviceAttribute("DataRate",   StringValue("100Gbps"));
-    qbb.SetChannelAttribute("Delay",     StringValue("1us"));
+    qbb.SetChannelAttribute("Delay",     StringValue(LINK_DELAY));
 
     Ipv4AddressHelper ipv4Hlp;
 
@@ -574,19 +571,19 @@ int main(int argc, char *argv[])
 
     auto installRdma = [&](Ptr<Node> node) {
         Ptr<RdmaHw> rdmaHw = CreateObject<RdmaHw>();
-        rdmaHw->SetAttribute("ClampTargetRate",      BooleanValue(false));
+        rdmaHw->SetAttribute("ClampTargetRate",      BooleanValue(CLAMP_TARGET_RATE));
         rdmaHw->SetAttribute("AlphaResumInterval",   DoubleValue(ALPHA_RESUME));
         rdmaHw->SetAttribute("RPTimer",              DoubleValue(RP_TIMER));
         rdmaHw->SetAttribute("FastRecoveryTimes",    UintegerValue(FAST_RECOV));
         rdmaHw->SetAttribute("EwmaGain",             DoubleValue(EWMA_GAIN));
-        rdmaHw->SetAttribute("RateAI",               DataRateValue(DataRate("40Mb/s")));
-        rdmaHw->SetAttribute("RateHAI",              DataRateValue(DataRate("100Mb/s")));
+        rdmaHw->SetAttribute("RateAI",               DataRateValue(DataRate(RATE_AI)));
+        rdmaHw->SetAttribute("RateHAI",              DataRateValue(DataRate(RATE_HAI)));
         rdmaHw->SetAttribute("L2BackToZero",         BooleanValue(false));
         rdmaHw->SetAttribute("L2ChunkSize",          UintegerValue(4000));
         rdmaHw->SetAttribute("L2AckInterval",        UintegerValue(1));
         rdmaHw->SetAttribute("CcMode",               UintegerValue(CC_MODE));
         rdmaHw->SetAttribute("RateDecreaseInterval", DoubleValue(RATE_DEC_INTV));
-        rdmaHw->SetAttribute("MinRate",              DataRateValue(DataRate("100Mb/s")));
+        rdmaHw->SetAttribute("MinRate",              DataRateValue(DataRate(MIN_RATE)));
         rdmaHw->SetAttribute("Mtu",                  UintegerValue(PACKET_PAYLOAD));
         rdmaHw->SetAttribute("MiThresh",             UintegerValue(5));
         rdmaHw->SetAttribute("VarWin",               BooleanValue(false));

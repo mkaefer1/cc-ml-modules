@@ -181,6 +181,7 @@
 #include <ns3/rdma-hw.h>
 #include <ns3/switch-node.h>
 #include "ns3/qbb-header.h"
+#include "rdma-scenario-common.h"
 
 using namespace ns3;
 using namespace std;
@@ -194,7 +195,7 @@ const uint32_t CC_MODE        = 1; // 1 = DCQCN (mode 11, the libtorch ML model,
 const uint32_t N_NODES        = 10;   // 9 workers + 1 PS
 const uint32_t PACKET_PAYLOAD = 4096;
 const double   PAUSE_TIME     = 5;
-const double   SIM_STOP_S     = 0.140;
+ double   SIM_STOP_S     = 0.140;
 
 // Node layout:
 //   0–3: Job A workers (AllReduce group A)
@@ -278,14 +279,9 @@ const double PROBE_START_T     = 0.125;   // Probe phase
 // KMAX=320: Wide enough that the double-wave storm fully saturates the ECN
 // marking range, guaranteeing PMAX probability → maximum MD.
 // ---------------------------------------------------------------------------
-const double   ALPHA_RESUME   = 55;
-const double   RP_TIMER       = 20;
-const double   EWMA_GAIN      = 1.0 / 16;
-const uint32_t FAST_RECOV     = 5;
-const double   RATE_DEC_INTV  = 4;
-const uint32_t KMIN_100G      = 80;    // See design note above
-const uint32_t KMAX_100G      = 320;
-const double   PMAX_100G      = 0.5;
+ uint32_t KMIN_100G      = 80;    // See design note above
+ uint32_t KMAX_100G      = 320;
+ double   PMAX_100G      = 0.5;
 const uint32_t SWITCH_BUF_MB  = 32;
 
 // ---------------------------------------------------------------------------
@@ -1049,12 +1045,13 @@ void monitor_buffer(NodeContainer *nc)
 // ---------------------------------------------------------------------------
 int main(int argc, char *argv[])
 {
+    ParseScenarioArgs(argc, argv);
     std::string cc_mode_name;
     if      (CC_MODE == 1)  cc_mode_name = "dcqcn";
     else if (CC_MODE == 11) cc_mode_name = "ml";
     else                    cc_mode_name = "mode_" + std::to_string(CC_MODE);
 
-    BASE_DIR = "data_out/" + scenario_name + "/" + cc_mode_name;
+    BASE_DIR = ScenarioBaseDir("data_out/" + scenario_name + "/" + cc_mode_name);
     system(("mkdir -p " + BASE_DIR).c_str());
 
     FCT_FILE        = BASE_DIR + "/fct-rttv3.txt";
@@ -1085,7 +1082,7 @@ int main(int argc, char *argv[])
 
     QbbHelper qbb;
     qbb.SetDeviceAttribute("DataRate",  StringValue("100Gbps"));
-    qbb.SetChannelAttribute("Delay",    StringValue("1us"));
+    qbb.SetChannelAttribute("Delay",    StringValue(LINK_DELAY));
 
     Ipv4AddressHelper ipv4Hlp;
 
@@ -1160,19 +1157,19 @@ int main(int argc, char *argv[])
 
     auto installRdma = [&](Ptr<Node> node) {
         Ptr<RdmaHw> rdmaHw = CreateObject<RdmaHw>();
-        rdmaHw->SetAttribute("ClampTargetRate",      BooleanValue(false));
+        rdmaHw->SetAttribute("ClampTargetRate",      BooleanValue(CLAMP_TARGET_RATE));
         rdmaHw->SetAttribute("AlphaResumInterval",   DoubleValue(ALPHA_RESUME));
         rdmaHw->SetAttribute("RPTimer",              DoubleValue(RP_TIMER));
         rdmaHw->SetAttribute("FastRecoveryTimes",    UintegerValue(FAST_RECOV));
         rdmaHw->SetAttribute("EwmaGain",             DoubleValue(EWMA_GAIN));
-        rdmaHw->SetAttribute("RateAI",               DataRateValue(DataRate("40Mb/s")));
-        rdmaHw->SetAttribute("RateHAI",              DataRateValue(DataRate("100Mb/s")));
+        rdmaHw->SetAttribute("RateAI",               DataRateValue(DataRate(RATE_AI)));
+        rdmaHw->SetAttribute("RateHAI",              DataRateValue(DataRate(RATE_HAI)));
         rdmaHw->SetAttribute("L2BackToZero",         BooleanValue(false));
         rdmaHw->SetAttribute("L2ChunkSize",          UintegerValue(4000));
         rdmaHw->SetAttribute("L2AckInterval",        UintegerValue(1));
         rdmaHw->SetAttribute("CcMode",               UintegerValue(CC_MODE));
         rdmaHw->SetAttribute("RateDecreaseInterval", DoubleValue(RATE_DEC_INTV));
-        rdmaHw->SetAttribute("MinRate",              DataRateValue(DataRate("100Mb/s")));
+        rdmaHw->SetAttribute("MinRate",              DataRateValue(DataRate(MIN_RATE)));
         rdmaHw->SetAttribute("Mtu",                  UintegerValue(PACKET_PAYLOAD));
         rdmaHw->SetAttribute("MiThresh",             UintegerValue(5));
         rdmaHw->SetAttribute("VarWin",               BooleanValue(false));

@@ -24,13 +24,17 @@ modules/                      one folder per CC module, self-contained (code may
       firmware/               generated network (hls4ml), created by convert.py
     tests/
       tb_ml_general.cpp       software testbench (tools/check_hls.py)
-tools/                        work on any module (argument: module name)
+tools/                        work on any module (argument: module name), and data generation
   check_hls.py                compile with g++ and run the testbench, no Vitis needed
   sim_includes.py             build setup for ns-3 (include dirs, CMake snippet)
   deploy.py                   copy the module's C++ into a Coyote checkout
+  ns3_sweep.py                run a sweep of ns-3 scenarios, store the logs as Parquet
+datagen/sweeps/               sweep files (TOML): scenarios x options to simulate
+ns3/                          ns-3 with the RDMA model and the rdma_cc scenarios (Jolanda's ns3_rdma, modified)
 src/cc_ml_modules/            shared Python code of the tools and scripts (paths, g++ build environment)
 wiki/                         documentation
-out/                          generated files, git-ignored: out/<module>/{model.pt, hls_prj/, hls_check/, sim/}
+out/                          generated files, git-ignored: out/<module>/{model.pt, hls_prj/, hls_check/, sim/},
+                              out/ns3/<sweep>/<run>/ (simulation data)
 ```
 
 ## Commands
@@ -42,6 +46,9 @@ uv sync
 uv run python modules/ml_general/model/train.py                  # -> out/ml_general/model.pt
 uv run python modules/ml_general/model/convert.py                # -> modules/ml_general/model/firmware/
 uv run python modules/ml_general/model/convert.py --synth        # + Vitis HLS synthesis report
+
+# Training data (ns-3, DCQCN with Coyote's parameters)
+uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml     # -> out/ns3/dcqcn_base/
 
 # Module C++ (any module)
 uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # g++ build + testbench
@@ -80,6 +87,7 @@ include path `<Coyote>/hw/services/network/hls`, so it always builds against the
 ## Documentation
 
 - [`workflow.md`](wiki/workflow.md): end-to-end workflow from ns-3 data to the hardware run, with status
+- [`data-generation.md`](wiki/data-generation.md): training data in ns-3: approach, scenario options, sweeps, output
 - [`model-design.md`](wiki/model-design.md): RTT invariance, window features and live inference (design)
 - [`convert-output.md`](wiki/convert-output.md): what `convert.py` produces and how it gets into Coyote
 - [`ns3-integration.md`](wiki/ns3-integration.md): which parts of a module run in ns-3, build setup, adapter

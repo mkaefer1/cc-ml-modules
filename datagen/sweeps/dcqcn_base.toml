@@ -1,0 +1,38 @@
+# Base sweep: DCQCN (Coyote parameters) over all rdma_cc scenarios, link delays, ECN settings and seeds.
+#
+#   uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml
+#
+# Every combination of the [matrix] lists is one run (11 x 5 x 2 x 3 = 330 runs). Paths are relative to the
+# repository root. See wiki/data-generation.md.
+
+name = "dcqcn_base"
+ns3_dir = "ns3/simulator/ns-3.39"
+out_dir = "out/ns3"          # runs go to <out_dir>/<name>/<run id>/
+jobs = 0                     # parallel simulations; 0 = number of CPU cores
+
+# Options passed to every run (see examples/rdma_cc/rdma-scenario-common.h). The DCQCN parameters default to
+# Coyote's DCQCN module and are not set here on purpose.
+[fixed]
+pcap = false
+
+[matrix]
+# ns-3 example names (examples/rdma_cc/CMakeLists.txt), not file names
+scenario = [
+    "rdma_one2one",             # rdma_simple_packet.cc: one flow, no congestion
+    "rdma_many_to_one",         # incast, 9 -> 1
+    "rdma_many2many",           # 6 senders -> 4 receivers
+    "rdma_all_to_all",          # waves of all-to-all flows
+    "rdma_2rings",              # rdma_ring.cc: ring communication
+    "rdma_elephant_mouse",      # long flows + waves of short flows
+    "rdma_synchronized_burst",  # synchronized on/off bursts
+    "rdma_dynamic",             # three load phases
+    "rdma_disappear",           # senders leave one by one (bandwidth reclamation)
+    "rdma_ml",                  # Jolanda's "chaos" scenario
+    "rdma_ml2",                 # Jolanda's RTT trap scenario
+]
+linkDelay = ["0.5us", "1us", "2us", "5us", "10us"]   # base RTT ~4 x link delay (2 hops each way)
+ecn = [
+    { kmin = 50, kmax = 250, pmax = 0.5 },
+    { kmin = 100, kmax = 400, pmax = 0.2 },
+]
+run = [1, 2, 3]                                       # random seed (ns-3 run number)

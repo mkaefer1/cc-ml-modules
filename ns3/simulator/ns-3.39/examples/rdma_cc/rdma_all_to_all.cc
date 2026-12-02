@@ -47,6 +47,7 @@
 #include <ns3/rdma-hw.h>
 #include <ns3/switch-node.h>
 #include "ns3/qbb-header.h"
+#include "rdma-scenario-common.h"
 
 using namespace ns3;
 using namespace std;
@@ -60,22 +61,17 @@ const uint32_t CC_MODE         = 1; // 1 = DCQCN (mode 11, the libtorch ML model
 const uint32_t N_NODES       = 10;          // fan-in
 const uint32_t PACKET_PAYLOAD  = 4096;        //ADJUST: bytes per RDMA packet 
 const double   PAUSE_TIME      = 5;           // PFC pause quantum (µs)
-const double   SIM_STOP_S      = 0.20;        // 500 ms for dynamic scenario
+ double   SIM_STOP_S      = 0.20;        // 500 ms for dynamic scenario
 const double   SIM_STARTS[N_NODES]    = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 const uint64_t FLOW_SIZE_START = 500000000;    // 50 MB per sender // 200000000
 const uint64_t FLOW_SIZE_END = 5000000;
 
 // DCQCN knobs
-const double   ALPHA_RESUME    = 55;
-const double   RP_TIMER        = 20;         // µs ADJUST
-const double   EWMA_GAIN       = 1.0 / 16;  //ADJUST mg
-const uint32_t FAST_RECOV      = 5;         //ADJUST
-const double   RATE_DEC_INTV   = 4; //ADJUST
 
 // ECN thresholds for 100 Gbps links
-const uint32_t KMIN_100G       = 50;         // a bit higher for this scenario
-const uint32_t KMAX_100G       = 250;         // a bit higher for this scenario
-const double   PMAX_100G       = 0.5;
+ uint32_t KMIN_100G       = 50;         // a bit higher for this scenario
+ uint32_t KMAX_100G       = 250;         // a bit higher for this scenario
+ double   PMAX_100G       = 0.5;
 const uint32_t SWITCH_BUF_MB   = 20;          // large buffer
 
 // Output files
@@ -748,6 +744,7 @@ void monitor_buffer(NodeContainer *n) {
 // ---------------------------------------------------------------------------
 int main(int argc, char *argv[])
 {
+    ParseScenarioArgs(argc, argv);
     // -----------------------------------------------------------------------
     // Output directory setup
     // -----------------------------------------------------------------------
@@ -762,7 +759,7 @@ int main(int argc, char *argv[])
     }
 
     // build directory path
-    BASE_DIR = "data_out/" + scenario_name + "/" + cc_mode_name;
+    BASE_DIR = ScenarioBaseDir("data_out/" + scenario_name + "/" + cc_mode_name);
 
     // create directories
     std::string cmd = "mkdir -p " + BASE_DIR;
@@ -806,7 +803,7 @@ int main(int argc, char *argv[])
     // -----------------------------------------------------------------------
     QbbHelper qbb;
     qbb.SetDeviceAttribute("DataRate",   StringValue("100Gbps"));
-    qbb.SetChannelAttribute("Delay",     StringValue("1us")); //adjust?
+    qbb.SetChannelAttribute("Delay",     StringValue(LINK_DELAY)); //adjust?
 
     Ipv4AddressHelper ipv4Hlp;
 
@@ -887,19 +884,19 @@ int main(int argc, char *argv[])
 
     auto installRdma = [&](Ptr<Node> node) {
         Ptr<RdmaHw> rdmaHw = CreateObject<RdmaHw>();
-        rdmaHw->SetAttribute("ClampTargetRate",      BooleanValue(false));
+        rdmaHw->SetAttribute("ClampTargetRate",      BooleanValue(CLAMP_TARGET_RATE));
         rdmaHw->SetAttribute("AlphaResumInterval",   DoubleValue(ALPHA_RESUME));
         rdmaHw->SetAttribute("RPTimer",              DoubleValue(RP_TIMER));
         rdmaHw->SetAttribute("FastRecoveryTimes",    UintegerValue(FAST_RECOV));
         rdmaHw->SetAttribute("EwmaGain",             DoubleValue(EWMA_GAIN));
-        rdmaHw->SetAttribute("RateAI",               DataRateValue(DataRate("40Mb/s"))); // DCQCN standard
-        rdmaHw->SetAttribute("RateHAI",              DataRateValue(DataRate("100Mb/s")));
+        rdmaHw->SetAttribute("RateAI",               DataRateValue(DataRate(RATE_AI))); // DCQCN standard
+        rdmaHw->SetAttribute("RateHAI",              DataRateValue(DataRate(RATE_HAI)));
         rdmaHw->SetAttribute("L2BackToZero",         BooleanValue(false));
         rdmaHw->SetAttribute("L2ChunkSize",          UintegerValue(4000));
         rdmaHw->SetAttribute("L2AckInterval",        UintegerValue(1));
         rdmaHw->SetAttribute("CcMode",               UintegerValue(CC_MODE));
         rdmaHw->SetAttribute("RateDecreaseInterval", DoubleValue(RATE_DEC_INTV));
-        rdmaHw->SetAttribute("MinRate",              DataRateValue(DataRate("100Mb/s")));
+        rdmaHw->SetAttribute("MinRate",              DataRateValue(DataRate(MIN_RATE)));
         rdmaHw->SetAttribute("Mtu",                  UintegerValue(PACKET_PAYLOAD));
         rdmaHw->SetAttribute("MiThresh",             UintegerValue(5));
         rdmaHw->SetAttribute("VarWin",               BooleanValue(false));

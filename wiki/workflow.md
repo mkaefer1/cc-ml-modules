@@ -24,7 +24,7 @@ for the design and [ns3-integration.md](ns3-integration.md) for the simulator si
 
 | Step | Status |
 |---|---|
-| 1 Data generation | ns-3 scenarios exist (Jolanda's `ns3_rdma`); need build fixes, DCQCN mode, more parameter variety |
+| 1 Data generation | Works: `tools/ns3_sweep.py` over the `rdma_cc` scenarios, DCQCN with Coyote's parameters, Parquet output |
 | 2 Dataset | **TODO**: log parser and replay tool |
 | 3 Training | Toy only (`model/train.py`, synthetic data, absolute-rate output) |
 | 4 Conversion | Works (`model/convert.py`), installs into `model/firmware/`; toy model not installed in `ml_general` |
@@ -36,27 +36,22 @@ for the design and [ns3-integration.md](ns3-integration.md) for the simulator si
 
 ## 1. Generate training data in ns-3
 
-Generator: [`jolandaoertli/ns3_rdma`](https://github.com/jolandaoertli/ns3_rdma),
-`simulator/ns-3.39/examples/rdma_cc/` (incast, all-to-all, ring, elephant/mice, bursts, …).
+Details: [data-generation.md](data-generation.md).
 
-1. **Build.** `src/point-to-point/CMakeLists.txt` links libtorch from hard-coded paths
-   (`/mnt/scratch/jooertli/libtorch/...`). Install libtorch (CPU build) and fix them, then
-   `./ns3 configure --enable-examples -d optimized && ./ns3 build`.
-2. **Use DCQCN as the expert:** set `CC_MODE = 1` at the top of each scenario. Several default to 11, which
-   loads a libtorch model from Jolanda's paths and fails.
-3. **Vary the scenarios.** All parameters are C++ constants; add `CommandLine` arguments (senders, link
-   delay, ECN thresholds, seed, output dir) so a script can sweep them. **Randomize the base RTT** (link
-   delays, hops) so the model cannot rely on a fixed value.
-4. **Run:** `mkdir -p data_out && ./ns3 run rdma_many_to_one`. Training data is the packet log
-   (`PACKET_LOG_FILE`, e.g. `data_out/INCAST/dcqcn/dcqcn-incast-packets.csv`):
+ns-3 with the RDMA model and Jolanda's `rdma_cc` scenarios lives in `ns3/simulator/ns-3.39` (her ML mode and
+libtorch removed, scenarios configurable from the command line, DCQCN set to Coyote's parameters). Configure
+once with `ns3/simulator/ns-3.39/configure.sh`, then:
 
-   `time_ns,sender_id,receiver_id,flow_num,event,ecn,ack_delta,tx_delta,curr_rtt,rate_bps,pkt_size,alpha,flow_size`
+```
+uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml
+```
 
-   Rows `DATA_TX` (sender sends a packet, `rate_bps` = current DCQCN rate) and `ACK`/`NACK` (sender receives
-   an ACK, `curr_rtt`, `ecn` = CNP flag in the ACK = ECN echo).
+runs every combination of scenario, link delay (base RTT), ECN setting and seed in the sweep file in parallel
+and writes `out/ns3/<sweep>/<run>/packets.parquet` (the training data: `DATA_TX` rows with DCQCN's rate,
+`ACK` rows with RTT and ECN echo), DCQCN state and queue logs, `params.json`, and a `manifest.csv`.
 
 Pitfalls: RTTs of ACKs whose sequence number was not stored are garbage (absolute simulation time), filter
-them; the log calls `fflush` per line, remove it for long runs; disable pcaps.
+them.
 
 ## 2. Build the dataset (TODO)
 
@@ -117,7 +112,7 @@ compiles the module with g++ (no Vitis) and runs `modules/ml_general/tests/tb_ml
 uv run python tools/sim_includes.py ml_general --coyote ~/git/eth/Coyote
 ```
 
-exports the module's build setup (`out/ml_general/sim/cc_ml.cmake`). In the ns-3 fork (TODO): include it in
+exports the module's build setup (`out/ml_general/sim/cc_ml.cmake`). In `ns3/` (TODO): include it in
 `src/point-to-point/CMakeLists.txt` and add a `cc_mode` (e.g. 12) to `RdmaHw` that turns ACKs/NACKs into
 `ccEvent`s, calls the module's step function per QP and applies the rate. Details in
 [ns3-integration.md](ns3-integration.md).
