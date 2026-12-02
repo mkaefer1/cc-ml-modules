@@ -22,6 +22,9 @@ modules/                      one folder per CC module, self-contained (code may
       train.py                training
       convert.py              hls4ml conversion, installs the network into firmware/
       firmware/               generated network (hls4ml), created by convert.py
+    dataset/
+      replay.cpp              runs features/ over a simulation's events (training data)
+      build_dataset.py        sweep -> dataset: features at inference points, labels
     tests/
       tb_ml_general.cpp       software testbench (tools/check_hls.py)
 tools/                        work on any module (argument: module name), and data generation
@@ -50,6 +53,9 @@ uv run python modules/ml_general/model/convert.py --synth        # + Vitis HLS s
 # Training data (ns-3, DCQCN with Coyote's parameters)
 uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml     # -> out/ns3/dcqcn_base/
 
+# Dataset (per module): replay a sweep through the module's feature preprocessor
+uv run python modules/ml_general/dataset/build_dataset.py out/ns3/dcqcn_base --coyote ~/git/eth/Coyote
+
 # Module C++ (any module)
 uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # g++ build + testbench
 uv run python tools/sim_includes.py ml_general --coyote ~/git/eth/Coyote   # ns-3 build setup
@@ -60,12 +66,12 @@ uv run python tools/deploy.py ml_general --coyote ~/git/eth/Coyote         # cop
 
 | Module | Coyote name | ID | Status |
 |---|---|---|---|
-| [`ml_general`](modules/ml_general/) | `EXT_ML_GENERAL` | 17 | Scaffold: structure in place, features and model TODO (behaves like `EXT_IDENTITY`) |
+| [`ml_general`](modules/ml_general/) | `EXT_ML_GENERAL` | 17 | Features, inference points, rate integrator and dataset done; network TODO (behaves like `EXT_IDENTITY`) |
 
 ## Deployment to Coyote
 
 **This repository is the source of truth.** `tools/deploy.py` copies a module's C++ (top, build files,
-`features/`, `model/model.hpp`, `model/firmware/`, keeping the folder structure) to
+`features/`, `model/model.hpp`, `model/firmware/`, keeping the folder structure; not `dataset/`) to
 `hw/services/network/hls/cc_ext/<module>/` in Coyote. Python, tests and READMEs are not copied. The copy is
 replaced on every deploy and carries a `DEPLOYED.md` marker with the source revision; never edit it in
 Coyote. Afterwards commit the copy in the network-stack submodule and bump the submodule in Coyote.

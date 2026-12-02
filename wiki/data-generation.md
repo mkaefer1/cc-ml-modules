@@ -13,7 +13,8 @@ datagen/sweeps/*.toml ──► tools/ns3_sweep.py ──► ns-3 scenario binar
                     out/ns3/<sweep>/manifest.csv
                                     │
                                     ▼
-                    dataset build (TODO): replay ACKs through modules/<module>/features/ -> rows
+                    modules/<module>/dataset/build_dataset.py: replay the events through the module's
+                    feature preprocessor -> out/<module>/dataset/<sweep>/<run id>.parquet (features, label)
 ```
 
 ## 1. Approach
@@ -102,12 +103,53 @@ dataset.
   ACKs see no congestion (ECN share 0–2 %). Cap or weight samples per scenario and keep enough congested
   phases.
 
-### Open decisions before building the dataset
+### Decisions: label, inference points, action
 
-- **Label definition:** DCQCN changes its rate on timers and cuts, not on every ACK. The label "rate of the next
-  `DATA_TX`" is mostly "no change". Alternatives: rate after a fixed time, or the next rate change; the action
-  encoding of the model follows from it.
-- **Inference points:** every ACK or every N ACKs, identical in dataset and hardware.
+Supervised learning needs pairs of *input* (what the sender knows at a moment) and *label* (what the expert did
+in that situation). Three choices define them; they hold for the dataset, ns-3 and the hardware alike.
+
+**What DCQCN does (measured, base sweep, 2 µs links, ECN 50/250 KB, seed 1, all scenarios; 4.6 M ACKs,
+175,537 rate changes):**
+
+| Finding | Number |
+|---|---|
+| ACKs followed by a rate change | 3.8 % |
+| ACKs between two changes | median 16 (5–95 %: 3–48) |
+| Time between two changes | median 55 µs (5–95 %: 45–59 µs) = DCQCN's timer T |
+| Increases / cuts | 95 % / 5 % |
+| Increase | median +0.4 % (5–95 %: +0.1 % to +2.5 %) |
+| Cut | median ×0.94; ×0.5 at the first cut of a flow (alpha = 1) |
+
+DCQCN is clock driven: every 55 µs a small step up, now and then a cut. When the next step comes depends on its
+timer phase, how deep a cut is on its alpha; neither is visible in the ACK stream.
+
+1. **Label: the expert's rate change over the next interval.**
+   `label = log2(expert rate at the next inference point / expert rate now)`, clipped to [-1, 0.25].
+   - Rejected: "rate of the next `DATA_TX` after each ACK" (Jolanda's label). 96 % of those labels are "no
+     change", the rest depend on the invisible timer phase; the model learns to keep the rate.
+   - Rejected: "the next rate change event": needs its timing, i.e. the hidden timer again.
+   - The interval label describes what DCQCN did over a span of time, wherever its timer was, and matches the
+     module's job: set the rate for the coming interval.
+2. **Inference points: the first ACK at least 4096 cycles (16.4 µs) after the previous one** (or after INIT,
+   once an RTT sample exists).
+   - A power of two: one comparison of the event timestamp, no division.
+   - About three decisions per DCQCN period, so a reaction to congestion within ~16 µs plus the ACK spacing.
+   - At most one model run per 16 µs per QP instead of one per ACK (every 84 cycles at line rate): room for
+     the II ≤ 9 requirement and a high ReuseFactor; about 10× fewer, less correlated dataset rows.
+   - Absolute time, like DCQCN's own timers, so labels are consistent across link delays.
+   - At very low rates ACKs, and therefore decisions, are rare. The time since the previous inference point is
+     an input feature, so the model can make larger steps after longer gaps; the label is measured over the
+     actual interval.
+3. **Action: `y = log2(new rate / current rate)`**, `ap_fixed<12,2>` (10 fraction bits, smallest step +0.07 %),
+   applied by the module's rate integrator as `rate *= 2^y`, y clamped to [-1, 0.25], the rate to
+   [10 Mb/s, line rate].
+   - Independent of the link speed (Jolanda: absolute rate in bit/s, tied to 100 Gb/s).
+   - Small steps stay visible: DCQCN's increases are as small as +0.1 % (log2 ≈ 0.0015).
+   - Regression rather than classes: the cut depth depends on alpha, which fixed classes cannot express.
+
+Consequence for the features: DCQCN's hidden state can only be estimated from history, so the features include a
+slow, alpha-like ECN average, the time since the last ECN echo and since the last inference point, and the rate
+relative to line rate (see the feature table in section 2).
 
 ## 2. Implementation
 
@@ -226,10 +268,59 @@ out/ns3/<sweep>/
 - The first ACKs of a flow see no history; the dataset builder handles the warm-up like the hardware does.
 - Check `manifest.csv` before use: status, ECN share (no marks means nothing to learn about congestion).
 
+### Dataset: `modules/ml_general/dataset/build_dataset.py`
+
+```
+uv run python modules/ml_general/dataset/build_dataset.py out/ns3/dcqcn_base --coyote ~/git/eth/Coyote
+```
+
+1. Compiles `dataset/replay.cpp` with g++ (environment from `src/cc_ml_modules/hls_env.py`). The replay includes
+   the module's `features/features.hpp`, the same code as on the FPGA and in ns-3.
+2. Per run (in parallel): the sender-side rows (`DATA_TX`, `ACK`, `NACK`) in time order go to the replay. Per
+   flow it calls INIT at the flow's first row, turns every ACK/NACK into a `ccEvent` (times and RTT in 4 ns
+   cycles, `ece` from the ECN echo, `rtt_valid` false for ns-3's garbage RTTs) and, at every inference point,
+   writes the feature vector together with the expert's current rate (teacher forcing: the rate input is
+   DCQCN's rate, not one the model chose).
+3. The label of a point is computed from the expert's rate at the next point of the same flow; the last point
+   of a flow has none and is dropped.
+
+Output, `out/ml_general/dataset/<sweep>/`:
+- `<run id>.parquet`: one row per inference point with `run_id`, `scenario`, `linkDelay`, `kmin`, `kmax`,
+  `pmax`, `run` (seed), `flow_num`, `time_ns`, `rate_bps`, the 8 features (float, exact values of the
+  `ap_fixed<16,1>` inputs), `dt_next_ns` (interval length), `label_raw` and `label`;
+- `manifest.csv`: per run rows, flows and label statistics;
+- `dataset.json`: feature names, label definition, inference interval, clip range.
+
+Features of `ml_general` (`features/features.hpp`), all scale free and in [-1, 1) as `ap_fixed<16,1>`:
+
+| # | Name | Definition |
+|---|---|---|
+| 0 | `q_fast` | log2(fast RTT EWMA / base RTT) / 8 (EWMA gain 1/4 per RTT sample) |
+| 1 | `q_slow` | log2(slow RTT EWMA / base RTT) / 8 (gain 1/32) |
+| 2 | `rtt_trend` | log2(fast / slow RTT EWMA) / 2 |
+| 3 | `ecn_fast` | per-ACK EWMA of the ECN echo (gain 1/8) |
+| 4 | `ecn_alpha` | per-interval EWMA of "ECN echo or CNP in this interval" (gain 1/64): DCQCN-alpha-like |
+| 5 | `t_since_ecn` | log2(cycles since the last ECN echo or CNP) / 32; ~1 if none yet |
+| 6 | `t_since_infer` | log2(cycles since the previous inference point) / 32 |
+| 7 | `rate` | log2(current rate / line rate) / 16 |
+
+Base RTT: two-window minimum of the RTT samples, window 2^23 cycles (33.6 ms). log2 is Mitchell's approximation
+(leading one plus a linear mantissa, error below 0.09), integer only.
+
+First check (one run per scenario, 2 µs links, ECN 50/250 KB, seed 1: 560,552 rows from 4.6 M ACKs):
+- intervals 16.5–22.5 µs (5–95 %);
+- labels: 29.7 % up, 68.8 % keep, 1.5 % down (three intervals per DCQCN period, one of them with its step);
+  0.08 % clipped;
+- labels follow the ECN features: mean label −0.216 shortly after an ECN echo (`t_since_ecn` < 0.4), +0.003
+  otherwise.
+
+Full base sweep (`dcqcn_base`, 330 runs): 16.2 M rows, 361 MB, all runs ok; labels 29.0 % up, 69.4 % keep,
+1.7 % down, 20,328 clipped. Rows per scenario range from 14.6 k (`rdma_one2one`) to 3.65 M (`rdma_disappear`):
+balance them when training.
+
 ### Next steps
 
-- **Dataset builder:** per flow, replay the ACK rows in order through `modules/<module>/features/` (the same
-  C++ as on the FPGA, via `src/cc_ml_modules/hls_env.py`) and write one row per inference point with features,
-  label, and `scenario`/`run`/`flow` columns.
+- **Training:** adapt `modules/ml_general/model/` to the dataset (8 inputs `ap_fixed<16,1>`, output y), with
+  the splits and balancing from section 1.
 - **More variety:** senders and flow sizes as options; further sweep files.
 - **DAgger:** the same sweep files with the trained model in ns-3 (closed loop), DCQCN as a shadow expert.

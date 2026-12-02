@@ -25,10 +25,10 @@ for the design and [ns3-integration.md](ns3-integration.md) for the simulator si
 | Step | Status |
 |---|---|
 | 1 Data generation | Works: `tools/ns3_sweep.py` over the `rdma_cc` scenarios, DCQCN with Coyote's parameters, Parquet output |
-| 2 Dataset | **TODO**: log parser and replay tool |
+| 2 Dataset | Works: `modules/ml_general/dataset/build_dataset.py` (replay through the feature preprocessor, interval labels) |
 | 3 Training | Toy only (`model/train.py`, synthetic data, absolute-rate output) |
 | 4 Conversion | Works (`model/convert.py`), installs into `model/firmware/`; toy model not installed in `ml_general` |
-| 5 Module code | Scaffold (`modules/ml_general`): state table, integrator and steps; `features/` and `model/model.hpp` **TODO** |
+| 5 Module code | Feature preprocessor, inference points, log2 action and rate integrator done; network call in `model/model.hpp` **TODO** |
 | 6 ns-3 closed loop | Build setup exists (`tools/sim_includes.py`); ns-3 CMake hook and `RdmaHw` adapter **TODO** |
 | 7 Synthesis | Possible through Coyote's build (below); not run yet |
 | 8 Deploy + build | `tools/deploy.py` works; ID 17 registered in Coyote |
@@ -53,18 +53,19 @@ and writes `out/ns3/<sweep>/<run>/packets.parquet` (the training data: `DATA_TX`
 Pitfalls: RTTs of ACKs whose sequence number was not stored are garbage (absolute simulation time), filter
 them.
 
-## 2. Build the dataset (TODO)
+## 2. Build the dataset
 
-Replay each flow's log **in order** through the module's feature stage, the same C++ as in hardware:
+```
+uv run python modules/ml_general/dataset/build_dataset.py out/ns3/dcqcn_base --coyote ~/git/eth/Coyote
+```
 
-- one `ccEvent` per ACK (`rtt` and `ts` converted to cycles, `ece` from the CNP flag, `rtt_valid`), INIT at the
-  first row of a flow;
-- after each event where hardware would run inference, write one row: the feature vector and the label
-  (the expert's decision: the rate of the next `DATA_TX`, or the action derived from it).
+Replays each flow's events in order through the module's feature preprocessor (`features/features.hpp`, the
+same C++ as in hardware, compiled into `dataset/replay.cpp`) and writes one row per inference point (every
+16.4 µs per flow): the 8 features and the label `log2(expert rate at the next point / expert rate now)`.
+Output: `out/ml_general/dataset/<sweep>/<run id>.parquet`, `manifest.csv`, `dataset.json`. Details and the
+reasoning behind label, inference points and action: [data-generation.md](data-generation.md).
 
-The replay tool compiles the module's feature preprocessor (`features/`) with the environment from
-`src/cc_ml_modules/hls_env.py` (as `tools/check_hls.py` and `tools/sim_includes.py` do), so dataset features are bit-identical to hardware features.
-Split train/test **by scenario or flow**, never by random rows.
+Split train/test **by scenario or run (seed)**, never by random rows.
 
 ## 3. Train
 
@@ -95,7 +96,7 @@ The network is installed into `modules/<module>/model/firmware/` (`--no-install`
 ## 5. Module code
 
 In `modules/<module>/`: `features/features.hpp` is the feature preprocessor (feature state, update per event,
-inference points, later the input vector); `model/model.hpp` runs the network and decodes an action;
+inference points, the feature vector); `model/model.hpp` runs the network and returns the action (log2 factor);
 `cc_ext_<module>.hpp` holds the per-QP state, the rate integrator and the step function that chains them;
 `cc_ext_<module>.cpp` is the HLS top (streams, state table). Rules: only use Coyote's interface (`cc_types.hpp`, `rocev2_config.hpp`), its constants instead
 of literal values, no `static` state inside the logic.
