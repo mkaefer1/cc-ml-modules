@@ -3,7 +3,7 @@
 The module lives here (modules/<module>) and its C++ is copied into Coyote's network stack as
 hw/services/network/hls/cc_ext/<module>, where the shell build picks it up (CC_EXT_MODULES).
 Copied: the build files, the top, features/ and model/ (model.hpp and the generated firmware/), keeping
-the folder structure. Not copied: Python (training), tests, dataset/ (replay), READMEs.
+the folder structure. Not copied: Python and its configs (training), tests, dataset/ (replay), READMEs.
 The copy in Coyote is never edited by hand: it is replaced on every deploy and carries a
 DEPLOYED.md marker with the source commit.
 
@@ -21,7 +21,7 @@ from cc_ml_modules.paths import REPO, module_dir
 
 MARKER: str = "DEPLOYED.md"
 # Everything in a module folder that does not belong into the hardware build
-NOT_DEPLOYED = shutil.ignore_patterns("*.py", "__pycache__", "tests", "dataset", "README.md")
+NOT_DEPLOYED = shutil.ignore_patterns("*.py", "*.toml", "__pycache__", "tests", "dataset", "README.md")
 
 
 def source_revision(module: str) -> str:

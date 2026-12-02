@@ -320,7 +320,7 @@ balance them when training.
 
 ### Next steps
 
-- **Training:** adapt `modules/ml_general/model/` to the dataset (8 inputs `ap_fixed<16,1>`, output y), with
-  the splits and balancing from section 1.
+- **Training:** the pipeline is in place (see [training.md](training.md)); the network and its loss are to be
+  designed.
 - **More variety:** senders and flow sizes as options; further sweep files.
 - **DAgger:** the same sweep files with the trained model in ns-3 (closed loop), DCQCN as a shadow expert.

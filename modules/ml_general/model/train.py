@@ -1,44 +1,84 @@
-"""Train the module's network (CPU is fine for a model this small).
+"""Train the network of ml_general on the dataset (CPU is fine for a model this small).
 
-    uv run python modules/ml_general/model/train.py      -> out/ml_general/model.pt
+    uv run python modules/ml_general/model/train.py                       # settings from model/train.toml
+    uv run python modules/ml_general/model/train.py --config my.toml
+
+Reads the dataset (modules/ml_general/dataset/build_dataset.py), splits it by run (train, val, held-out
+scenarios, held-out link delays), trains build_model() from network.py with loss_fn from loss.py, evaluates
+every split (evaluate.py) and writes to out/ml_general/train/:
+    model.pt              trained weights (convert.py reads them)
+    metrics.json          final metrics per split, per scenario for the held-out scenarios
+    convert_inputs.npy    validation inputs for convert.py's bit-exact check
+    train.toml            the configuration used
 """
+import argparse
+import json
+import shutil
+import tomllib
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
 
-from cc_ml_modules.paths import module_of_script, out_dir
-from dataset import make_dataset
-from network import CcMlp
+from cc_ml_modules.paths import REPO, module_of_script, out_dir
+from data import describe, load_splits
+from evaluate import evaluate, table
+from loss import loss_fn
+from network import build_model
 
-OUT = out_dir(module_of_script(__file__))
-torch.manual_seed(0)
-x_train_np, y_train_np = make_dataset(200_000, seed=0)
-x_test, y_test = make_dataset(20_000, seed=1)
-x_train: torch.Tensor = torch.from_numpy(x_train_np)
-y_train: torch.Tensor = torch.from_numpy(y_train_np)
+HERE = Path(__file__).resolve().parent
+OUT = out_dir(module_of_script(__file__)) / "train"
 
-model = CcMlp()
-opt = torch.optim.Adam(model.parameters(), lr=2e-3)
-sched = torch.optim.lr_scheduler.StepLR(opt, step_size=10, gamma=0.5)
-loader = torch.utils.data.DataLoader(
-    torch.utils.data.TensorDataset(x_train, y_train), batch_size=512, shuffle=True
-)
 
-for epoch in range(60):
-    model.train()
-    for xb, yb in loader:
-        opt.zero_grad()
-        loss = torch.nn.functional.mse_loss(model(xb), yb)
-        loss.backward()
-        opt.step()
-    sched.step()
-    model.eval()
-    with torch.no_grad():
-        pred = model(torch.from_numpy(x_test)).numpy()
-    print(
-        f"epoch {epoch:2d}  test MAE {np.abs(pred - y_test).mean():.4f} (fraction of line rate)"
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", type=Path, default=HERE / "train.toml")
+    args = parser.parse_args()
+    cfg: dict[str, Any] = tomllib.loads(args.config.read_text())
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(cfg["seed"])
+    splits = load_splits(REPO / cfg["dataset"], cfg["split"], cfg["sampling"]["max_rows_per_scenario"], cfg["seed"])
+    print(describe(splits), flush=True)
+
+    train = splits["train"]
+    weight = torch.ones_like(train.y)
+    weight[train.y < 0] = float(cfg["sampling"]["cut_weight"])
+    loader = torch.utils.data.DataLoader(
+        torch.utils.data.TensorDataset(train.x, train.y, weight),
+        batch_size=cfg["train"]["batch_size"], shuffle=True,
     )
 
-torch.save(model.state_dict(), OUT / "model.pt")
-np.save(OUT / "x_test.npy", x_test)
-print(f"saved {OUT / 'model.pt'}")
+    model = build_model()
+    opt = torch.optim.Adam(model.parameters(), lr=cfg["train"]["lr"])
+    sched = torch.optim.lr_scheduler.StepLR(opt, step_size=cfg["train"]["lr_step_epochs"], gamma=0.5)
+    for epoch in range(cfg["train"]["epochs"]):
+        model.train()
+        total, n = 0.0, 0
+        for xb, yb, wb in loader:
+            opt.zero_grad()
+            loss = loss_fn(model(xb), yb, xb, wb)
+            loss.backward()
+            opt.step()
+            total += loss.item() * len(yb)
+            n += len(yb)
+        sched.step()
+        val = evaluate(model, splits["val"])
+        print(f"epoch {epoch:3d}  train loss {total / n:.6f}  val mae {val['mae']:.5f}  "
+              f"direction {val['direction_accuracy']:.3f}  cut recall {val['cut_recall']:.3f}", flush=True)
+
+    results = {name: evaluate(model, s, per_scenario=(name == "test_scenario")) for name, s in splits.items()}
+    print("\n" + table(results))
+
+    torch.save(model.state_dict(), OUT / "model.pt")
+    (OUT / "metrics.json").write_text(json.dumps(results, indent=2) + "\n")
+    rng = np.random.default_rng(cfg["seed"])
+    val_x = splits["val"].x.numpy()
+    np.save(OUT / "convert_inputs.npy", val_x[rng.choice(len(val_x), min(20000, len(val_x)), replace=False)])
+    shutil.copy(args.config, OUT / "train.toml")
+    print(f"\nsaved {OUT / 'model.pt'}, metrics.json, convert_inputs.npy")
+
+
+if __name__ == "__main__":
+    main()

@@ -6,7 +6,7 @@ ID 17), from generating training data in ns-3 to running the module in Coyote on
 ```
  1 ns-3 (DCQCN as expert) ──► packet logs (CSV)
  2 replay through the feature stage ──► dataset (features, label)
- 3 train (PyTorch + Brevitas) ──► model.pt
+ 3 train (PyTorch + Brevitas) ──► out/<module>/train/model.pt
  4 convert (hls4ml) ──► model/firmware/                 bit-exact check vs. PyTorch
  5 module code (features/ + model/ + integrator) ──► tools/check_hls.py
  6 ns-3 closed loop (same C++ module) ──► FCT, queues, throughput   ──┐ DAgger: new states
@@ -26,9 +26,9 @@ for the design and [ns3-integration.md](ns3-integration.md) for the simulator si
 |---|---|
 | 1 Data generation | Works: `tools/ns3_sweep.py` over the `rdma_cc` scenarios, DCQCN with Coyote's parameters, Parquet output |
 | 2 Dataset | Works: `modules/ml_general/dataset/build_dataset.py` (replay through the feature preprocessor, interval labels) |
-| 3 Training | Toy only (`model/train.py`, synthetic data, absolute-rate output) |
-| 4 Conversion | Works (`model/convert.py`), installs into `model/firmware/`; toy model not installed in `ml_general` |
-| 5 Module code | Feature preprocessor, inference points, log2 action and rate integrator done; network call in `model/model.hpp` **TODO** |
+| 3 Training | Pipeline done (`model/train.py`: dataset, splits, sampling, metrics); network and loss are placeholders to be replaced |
+| 4 Conversion | Works (`model/convert.py` + `check_model.py`, bit-exact); `model.hpp` calls the network once `firmware/` exists |
+| 5 Module code | Done: feature preprocessor, inference points, log2 action, rate integrator, network call |
 | 6 ns-3 closed loop | Build setup exists (`tools/sim_includes.py`); ns-3 CMake hook and `RdmaHw` adapter **TODO** |
 | 7 Synthesis | Possible through Coyote's build (below); not run yet |
 | 8 Deploy + build | `tools/deploy.py` works; ID 17 registered in Coyote |
@@ -73,25 +73,25 @@ Split train/test **by scenario or run (seed)**, never by random rows.
 uv run python modules/ml_general/model/train.py
 ```
 
-Brevitas quantization-aware training (fixed-point quantizers with power-of-two scales), plain PyTorch loop.
-Architecture in `model/network.py`, data in `model/dataset.py`. Output: `out/<module>/model.pt`. Today it
-trains a toy MLP on synthetic data; for real models it reads the
-dataset from step 2 and should output an **action** (multiplicative rate change), not an absolute rate.
-Keep the model small (II ≤ 9 cycles, area): see [model-design.md](model-design.md).
+Trains `build_model()` from `model/network.py` with `loss_fn` from `model/loss.py` on the dataset (settings in
+`model/train.toml`): splits by run (train, val = held-out seeds, held-out scenarios, held-out link delays),
+at most 200,000 rows per scenario, metrics per split that separate the expert's cuts, keeps and increases.
+Output: `out/<module>/train/` (`model.pt`, `metrics.json`, `convert_inputs.npy`). Network and loss are
+placeholders; the network contract (input `ap_fixed<16,1>`, output y as `ap_fixed<12,2>`) is in
+[training.md](training.md).
 
 ## 4. Convert to HLS
 
 ```
 uv run python modules/ml_general/model/convert.py
+uv run python modules/ml_general/model/check_model.py --coyote ~/git/eth/Coyote
 ```
 
-Brevitas → QONNX → hls4ml (Vitis backend, `io_parallel`, U55C, 4 ns). Generates the C++ network `<module>_net()`
-with weights and checks it against PyTorch on the test inputs (`bit-exact: 100.00 %` is required).
-The hls4ml input port type must equal the Brevitas input quantizer, and features must fit the input format.
-See [convert-output.md](convert-output.md).
-
-The network is installed into `modules/<module>/model/firmware/` (`--no-install` keeps it in
-`out/<module>/hls_prj/` only). `model/model.hpp` then has to call it.
+Brevitas → QONNX → hls4ml (Vitis backend, `io_parallel`, U55C, 4 ns). Generates the C++ network
+`<module>_net()`, checks it bit-exactly against PyTorch on validation feature vectors and its output type,
+and installs it into `modules/<module>/model/firmware/` (`--no-install` keeps it in `out/<module>/hls_prj/`).
+`model/model.hpp` calls it from then on; `check_model.py` checks that chain against PyTorch too. See
+[training.md](training.md) and [convert-output.md](convert-output.md).
 
 ## 5. Module code
 

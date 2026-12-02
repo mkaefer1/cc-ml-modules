@@ -1,0 +1,24 @@
+# Training configuration of ml_general (read by train.py). Paths relative to the repository root.
+# See wiki/training.md.
+
+dataset = "out/ml_general/dataset/dcqcn_base"   # built by modules/ml_general/dataset/build_dataset.py
+seed = 0                                        # sampling, initialization, shuffling
+
+[split]
+# Validation: these seeds (ns-3 --run) of the training scenarios and link delays
+val_runs = [3]
+# Generalization tests, never trained on: whole scenarios, and link delays (base RTTs)
+test_scenarios = ["rdma_ml", "rdma_ml2"]
+test_link_delays = ["10us"]
+
+[sampling]
+# At most this many rows per scenario and split (training data is otherwise dominated by long scenarios)
+max_rows_per_scenario = 200000
+# Rows whose label is a cut (label < 0) count this many times in the loss (1 = no extra weight)
+cut_weight = 1.0
+
+[train]
+epochs = 20
+batch_size = 1024
+lr = 2e-3
+lr_step_epochs = 8      # halve the learning rate every N epochs

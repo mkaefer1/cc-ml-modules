@@ -1,5 +1,8 @@
 """Convert the trained network to HLS C++: PyTorch/Brevitas -> QONNX -> hls4ml, checked bit-exactly.
 
+Reads out/ml_general/train/model.pt and convert_inputs.npy (written by train.py; real feature vectors from the
+validation split) and network.build_model().
+
     uv run python modules/ml_general/model/convert.py               -> model/firmware/ (the module's network)
     uv run python modules/ml_general/model/convert.py --no-install  -> only out/ml_general/hls_prj/
     uv run python modules/ml_general/model/convert.py --synth       + Vitis HLS synthesis report
@@ -24,17 +27,21 @@ from qonnx.transformation.gemm_to_matmul import GemmToMatMul
 from qonnx.util.cleanup import cleanup_model
 
 from cc_ml_modules.paths import module_of_script, out_dir
-from network import CcMlp
+from network import build_model
 
 MODULE = module_of_script(__file__)
 OUT = out_dir(MODULE)
 FIRMWARE = Path(__file__).resolve().parent / "firmware"
 
+# The action type of model/model.hpp (mlGeneralLog2Factor_t) and the feature type (mlGeneralFeature_t)
+OUTPUT_PRECISION = "fixed<12,2"
+INPUT_PRECISION = "fixed<16,1,RND_CONV,SAT>"
+
 # 1. Load the trained model
-model = CcMlp()
-model.load_state_dict(torch.load(OUT / "model.pt"))
+model = build_model()
+model.load_state_dict(torch.load(OUT / "train" / "model.pt"))
 model.eval()
-x_test = np.load(OUT / "x_test.npy")
+x_test = np.load(OUT / "train" / "convert_inputs.npy")
 
 # 2. Export to QONNX: an ONNX graph plus "Quant" nodes that describe each fixed-point format
 export_qonnx(model, torch.from_numpy(x_test[:1]), export_path=str(OUT / "model_qonnx.onnx"))
@@ -54,10 +61,9 @@ config = hls4ml.utils.config_from_onnx_model(
     qmodel, granularity="name", backend="Vitis", default_precision="fixed<24,10>", default_reuse_factor=4
 )
 config["Model"]["Strategy"] = "Resource"
-# The model input port: the same 8-bit format as the Brevitas input quantizer (round, saturate).
-# The hardware feature stage then hands over exactly this type, and float inputs in predict()
-# are rounded like Brevitas rounds them.
-config["LayerName"]["global_in"]["Precision"] = "fixed<8,1,RND_CONV,SAT>"
+# The model input port: the feature format ap_fixed<16,1> (= network.input_quant()), so the feature
+# preprocessor's values pass unchanged, and float inputs in predict() are rounded like Brevitas rounds them.
+config["LayerName"]["global_in"]["Precision"] = INPUT_PRECISION
 
 hls_model = hls4ml.converters.convert_from_onnx_model(
     qmodel,
@@ -81,10 +87,17 @@ with torch.no_grad():
 diff = np.abs(y_hls - y_torch)
 print(f"samples:          {len(x_test)}")
 print(f"bit-exact:        {np.mean(diff == 0) * 100:.2f} %")
-print(f"max |difference|: {diff.max():.6f} (output step {1/128:.6f})")
+print(f"max |difference|: {diff.max():.6f} (output step {1/1024:.6f})")
 print("layer precisions:")
 for layer in hls_model.get_layers():
     print(f"  {layer.name:24s} {layer.class_name:16s} {layer.get_output_variable().type.precision}")
+
+# The network's output type must be the action type of model.hpp, and the C++ must match PyTorch exactly
+out_precision = str(list(hls_model.get_layers())[-1].get_output_variable().type.precision)
+if not out_precision.startswith(OUTPUT_PRECISION):
+    sys.exit(f"output precision {out_precision}, expected {OUTPUT_PRECISION},...>: check network.output_quant()")
+if np.any(diff != 0):
+    sys.exit("hls4ml C++ and PyTorch differ: not installing the network")
 
 # 6. Install the generated network into the module (model/firmware/). Not copied: hls4ml's ap_types (Vitis
 #    ships them; g++ builds get them from the hls4ml package) and the g++ libraries of step 5

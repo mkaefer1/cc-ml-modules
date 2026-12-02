@@ -35,11 +35,19 @@ static void test_top() {
     assert(upd.qpn == qpn);
     assert(upd.rate_mbps == CC_LINE_RATE_MBPS);
 
-    for (uint32_t i = 1; i <= 2000; i++) {           // many inference points, but the stub model keeps the rate
+    for (uint32_t i = 1; i <= 2000; i++) {           // many inference points
         ev.write(ack_event(qpn, i * 84, 1000, false));
         cc_ext_ml_general_top(init, ev, rate);
     }
-    assert(rate.empty());
+#if ML_GENERAL_HAS_NETWORK
+    while (!rate.empty()) {                          // a network may change the rate: updates must be well formed
+        upd = rate.read();
+        assert(upd.module_id == CC_MOD_ID_EXT_ML_GENERAL && upd.qpn == qpn);
+        assert(upd.rate_mbps >= CC_MIN_RATE_MBPS && upd.rate_mbps <= CC_LINE_RATE_MBPS);
+    }
+#else
+    assert(rate.empty());                            // without a network the model keeps the rate
+#endif
 }
 
 // Mitchell log2: within 0.09 of the exact value
@@ -138,6 +146,6 @@ int main() {
     test_log2();
     test_features();
     test_integrator();
-    printf("tb_ml_general: ok\n");
+    printf("tb_ml_general: ok (%s)\n", ML_GENERAL_HAS_NETWORK ? "with network" : "without network");
     return 0;
 }

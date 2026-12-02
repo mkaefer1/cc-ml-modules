@@ -17,16 +17,20 @@ modules/                      one folder per CC module, self-contained (code may
     features/                 feature preprocessor: per-QP feature state, update per ccEvent, model input vector
     model/                    the model
       model.hpp               C++ entry: features -> network -> action
-      network.py              network architecture (Brevitas)
-      dataset.py              training data (toy for now)
+      network.py              network architecture (Brevitas), build_model(): placeholder, to be replaced
+      loss.py                 loss_fn(): placeholder, to be replaced
+      train.toml              training configuration (dataset, splits, sampling, epochs)
+      data.py, evaluate.py    dataset loading and splits; metrics
       train.py                training
-      convert.py              hls4ml conversion, installs the network into firmware/
+      convert.py              hls4ml conversion, checks, installs the network into firmware/
+      check_model.py          module C++ (model.hpp + firmware/) vs PyTorch
       firmware/               generated network (hls4ml), created by convert.py
     dataset/
       replay.cpp              runs features/ over a simulation's events (training data)
       build_dataset.py        sweep -> dataset: features at inference points, labels
     tests/
       tb_ml_general.cpp       software testbench (tools/check_hls.py)
+      tb_model.cpp            model test (model/check_model.py)
 tools/                        work on any module (argument: module name), and data generation
   check_hls.py                compile with g++ and run the testbench, no Vitis needed
   sim_includes.py             build setup for ns-3 (include dirs, CMake snippet)
@@ -36,7 +40,7 @@ datagen/sweeps/               sweep files (TOML): scenarios x options to simulat
 ns3/                          ns-3 with the RDMA model and the rdma_cc scenarios (Jolanda's ns3_rdma, modified)
 src/cc_ml_modules/            shared Python code of the tools and scripts (paths, g++ build environment)
 wiki/                         documentation
-out/                          generated files, git-ignored: out/<module>/{model.pt, hls_prj/, hls_check/, sim/},
+out/                          generated files, git-ignored: out/<module>/{dataset/, train/, hls_prj/, hls_check/, sim/},
                               out/ns3/<sweep>/<run>/ (simulation data)
 ```
 
@@ -46,9 +50,10 @@ out/                          generated files, git-ignored: out/<module>/{model.
 uv sync
 
 # Model (per module)
-uv run python modules/ml_general/model/train.py                  # -> out/ml_general/model.pt
+uv run python modules/ml_general/model/train.py                  # -> out/ml_general/train/ (model.pt, metrics.json)
 uv run python modules/ml_general/model/convert.py                # -> modules/ml_general/model/firmware/
 uv run python modules/ml_general/model/convert.py --synth        # + Vitis HLS synthesis report
+uv run python modules/ml_general/model/check_model.py --coyote ~/git/eth/Coyote   # module C++ vs PyTorch
 
 # Training data (ns-3, DCQCN with Coyote's parameters)
 uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml     # -> out/ns3/dcqcn_base/
@@ -66,7 +71,7 @@ uv run python tools/deploy.py ml_general --coyote ~/git/eth/Coyote         # cop
 
 | Module | Coyote name | ID | Status |
 |---|---|---|---|
-| [`ml_general`](modules/ml_general/) | `EXT_ML_GENERAL` | 17 | Features, inference points, rate integrator and dataset done; network TODO (behaves like `EXT_IDENTITY`) |
+| [`ml_general`](modules/ml_general/) | `EXT_ML_GENERAL` | 17 | Features, rate integrator, dataset, training and conversion pipeline done; network to be designed (behaves like `EXT_IDENTITY`) |
 
 ## Deployment to Coyote
 
@@ -85,7 +90,7 @@ include path `<Coyote>/hw/services/network/hls`, so it always builds against the
   (`MAX_QPS`, `CC_LINE_RATE_MBPS`, …) instead of literal values, no other stack headers.
 - **No `static` state in the logic:** state lives in explicit structs passed by reference, so the same code
   runs in HLS, ns-3 and the dataset replay. Only the HLS top keeps a static table.
-- **Features must fit the input format** (e.g. `ap_fixed<8,1>`, range [-1, 1)): scale them with powers of two,
+- **Features must fit the input format** (`ap_fixed<16,1>`, range [-1, 1)): scale them with powers of two,
   identically in the feature preprocessor and the training data.
 - **The hls4ml input port type equals the Brevitas input quantizer** (`convert.py`), otherwise float inputs
   are rounded differently and the C++ no longer matches PyTorch bit for bit.
@@ -95,5 +100,6 @@ include path `<Coyote>/hw/services/network/hls`, so it always builds against the
 - [`workflow.md`](wiki/workflow.md): end-to-end workflow from ns-3 data to the hardware run, with status
 - [`data-generation.md`](wiki/data-generation.md): training data in ns-3: approach, scenario options, sweeps, output
 - [`model-design.md`](wiki/model-design.md): RTT invariance, window features and live inference (design)
+- [`training.md`](wiki/training.md): training, conversion and integration of the network; the network contract
 - [`convert-output.md`](wiki/convert-output.md): what `convert.py` produces and how it gets into Coyote
 - [`ns3-integration.md`](wiki/ns3-integration.md): which parts of a module run in ns-3, build setup, adapter

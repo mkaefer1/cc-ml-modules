@@ -2,7 +2,9 @@
 
 `modules/<module>/model/convert.py` produces two kinds of output: **files in `out/<module>/`** and a **check printed to
 the terminal**. It then installs the generated network into the module (`modules/<module>/model/firmware/`).
-The examples below are from `ml_general` with the toy model; the network function is named `<module>_net()`.
+The examples below are from an early toy model of `ml_general` (4 inputs in `ap_fixed<8,1>`); the current
+module uses 8 inputs in `ap_fixed<16,1>` and an `ap_fixed<12,2>` output (see [training.md](training.md)). The
+network function is named `<module>_net()`.
 The most important file is a C++ function that computes the neural network with fixed-point numbers,
 which Vitis HLS can turn into hardware.
 
