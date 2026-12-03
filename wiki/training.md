@@ -21,7 +21,8 @@ out/ml_general/dataset/<sweep>/   ──► model/train.py ──► out/ml_gene
 ## Commands
 
 ```
-uv run python modules/ml_general/model/train.py                            # train, evaluate
+uv run python modules/ml_general/model/train.py                            # train, evaluate, plot
+uv run python modules/ml_general/model/plots.py                            # redraw the plots of the last run
 uv run python modules/ml_general/model/convert.py                          # -> model/firmware/
 uv run python modules/ml_general/model/check_model.py --coyote ~/git/eth/Coyote
 uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # module testbench, with the network
@@ -36,6 +37,7 @@ uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # mod
 | `train.toml` | dataset, splits, sampling, epochs, learning rate | adjust |
 | `data.py` | reads the dataset, splits by run, samples per scenario | |
 | `evaluate.py` | metrics per split | |
+| `plots.py` | plots of a training run (called by `train.py`; run alone to redraw) | |
 | `train.py` | training loop, writes `out/ml_general/train/` | |
 | `convert.py` | Brevitas → QONNX → hls4ml, checks, installs `firmware/` | |
 | `check_model.py` | module C++ model vs PyTorch | |
@@ -103,6 +105,24 @@ scores well on it). Per split, `train.py` prints and stores (`metrics.json`, per
 
 Offline metrics only show how well the network imitates single decisions. Whether it works as a congestion
 controller shows only in closed loop (ns-3, then hardware).
+
+## Plots (`plots.py`)
+
+`train.py` writes PNG plots to `out/ml_general/train/plots/` at the end of training (`plots.py` alone redraws
+them from the last run's `model.pt`, `history.json` and `train.toml`):
+
+| Plot | Shows |
+|---|---|
+| `training_curves.png` | training loss and validation MAE, direction accuracy, cut recall and precision per epoch |
+| `pred_vs_label.png` | model output against the expert's label (density, log scale) for validation, held-out scenarios and held-out link delay; the diagonal is perfect imitation |
+| `errors_by_decision.png` | error on the expert's cuts, keeps and raises, per split |
+| `cut_depth.png` | on the expert's cuts (validation): distribution of the expert's and the model's y |
+| `per_scenario.png` | error and cut recall per scenario, trained (validation) and held-out |
+| `flow_example.png` | the validation flow with the most cuts, all its inference points: rate over the whole flow, and a 2 ms zoom with the expert's rate, where the model would step to, and both decisions |
+
+The flow example is teacher-forced like the dataset: every point starts from the expert's rate, so it shows
+single decisions, not the closed loop (that is the ns-3 test). How to read each plot and which patterns point
+to which problem: [training-plots.md](training-plots.md).
 
 ## Conversion (`convert.py`)
 

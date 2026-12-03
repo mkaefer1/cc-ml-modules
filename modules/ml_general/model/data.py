@@ -81,7 +81,8 @@ def load_splits(dataset: Path, split_cfg: dict[str, Any], max_rows_per_scenario:
         splits[name] = Split(
             x=torch.from_numpy(df[features].to_numpy(np.float32, copy=True)),
             y=torch.from_numpy(df["label"].to_numpy(np.float32, copy=True)).unsqueeze(1),
-            meta=df[["run_id", "scenario", "linkDelay", "kmin", "run", "flow_num", "time_ns"]].reset_index(drop=True),
+            meta=df[["run_id", "scenario", "linkDelay", "kmin", "run", "flow_num", "time_ns", "rate_bps"]]
+            .reset_index(drop=True),
         )
     return splits
 

@@ -49,8 +49,10 @@ def metrics(pred: np.ndarray, y: np.ndarray) -> dict[str, float]:
     return m
 
 
-def evaluate(model: nn.Module, split: Split, per_scenario: bool = False) -> dict[str, Any]:
-    pred = predict(model, split.x)
+def evaluate(model: nn.Module, split: Split, per_scenario: bool = False, pred: np.ndarray | None = None) -> dict[str, Any]:
+    """Metrics of the model on a split; pred: the model's outputs if already computed."""
+    if pred is None:
+        pred = predict(model, split.x)
     y = split.y.numpy().reshape(-1)
     result: dict[str, Any] = metrics(pred, y)
     if per_scenario:

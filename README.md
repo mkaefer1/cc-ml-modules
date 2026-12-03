@@ -21,6 +21,7 @@ modules/                      one folder per CC module, self-contained (code may
       loss.py                 loss_fn(): placeholder, to be replaced
       train.toml              training configuration (dataset, splits, sampling, epochs)
       data.py, evaluate.py    dataset loading and splits; metrics
+      plots.py                plots of a training run (out/ml_general/train/plots/)
       train.py                training
       convert.py              hls4ml conversion, checks, installs the network into firmware/
       check_model.py          module C++ (model.hpp + firmware/) vs PyTorch
@@ -50,7 +51,7 @@ out/                          generated files, git-ignored: out/<module>/{datase
 uv sync
 
 # Model (per module)
-uv run python modules/ml_general/model/train.py                  # -> out/ml_general/train/ (model.pt, metrics.json)
+uv run python modules/ml_general/model/train.py                  # -> out/ml_general/train/ (model.pt, metrics.json, plots/)
 uv run python modules/ml_general/model/convert.py                # -> modules/ml_general/model/firmware/
 uv run python modules/ml_general/model/convert.py --synth        # + Vitis HLS synthesis report
 uv run python modules/ml_general/model/check_model.py --coyote ~/git/eth/Coyote   # module C++ vs PyTorch
@@ -101,5 +102,6 @@ include path `<Coyote>/hw/services/network/hls`, so it always builds against the
 - [`data-generation.md`](wiki/data-generation.md): training data in ns-3: approach, scenario options, sweeps, output
 - [`model-design.md`](wiki/model-design.md): RTT invariance, window features and live inference (design)
 - [`training.md`](wiki/training.md): training, conversion and integration of the network; the network contract
+- [`training-plots.md`](wiki/training-plots.md): what each training plot shows and how to read it
 - [`convert-output.md`](wiki/convert-output.md): what `convert.py` produces and how it gets into Coyote
 - [`ns3-integration.md`](wiki/ns3-integration.md): which parts of a module run in ns-3, build setup, adapter

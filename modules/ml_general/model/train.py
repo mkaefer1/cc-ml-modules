@@ -8,6 +8,8 @@ scenarios, held-out link delays), trains build_model() from network.py with loss
 every split (evaluate.py) and writes to out/ml_general/train/:
     model.pt              trained weights (convert.py reads them)
     metrics.json          final metrics per split, per scenario for the held-out scenarios
+    history.json          loss and validation metrics per epoch
+    plots/                training curves and result plots (plots.py)
     convert_inputs.npy    validation inputs for convert.py's bit-exact check
     train.toml            the configuration used
 """
@@ -22,10 +24,11 @@ import numpy as np
 import torch
 
 from cc_ml_modules.paths import REPO, module_of_script, out_dir
-from data import describe, load_splits
-from evaluate import evaluate, table
+from data import describe, load_info, load_splits
+from evaluate import evaluate, predict, table
 from loss import loss_fn
 from network import build_model
+from plots import plot_all
 
 HERE = Path(__file__).resolve().parent
 OUT = out_dir(module_of_script(__file__)) / "train"
@@ -53,6 +56,7 @@ def main() -> None:
     model = build_model()
     opt = torch.optim.Adam(model.parameters(), lr=cfg["train"]["lr"])
     sched = torch.optim.lr_scheduler.StepLR(opt, step_size=cfg["train"]["lr_step_epochs"], gamma=0.5)
+    history: list[dict[str, float]] = []
     for epoch in range(cfg["train"]["epochs"]):
         model.train()
         total, n = 0.0, 0
@@ -65,14 +69,23 @@ def main() -> None:
             n += len(yb)
         sched.step()
         val = evaluate(model, splits["val"])
+        history.append({"epoch": epoch, "train_loss": total / n, "lr": float(sched.get_last_lr()[0]),
+                        **{f"val_{k}": v for k, v in val.items() if isinstance(v, float)}})
         print(f"epoch {epoch:3d}  train loss {total / n:.6f}  val mae {val['mae']:.5f}  "
               f"direction {val['direction_accuracy']:.3f}  cut recall {val['cut_recall']:.3f}", flush=True)
 
-    results = {name: evaluate(model, s, per_scenario=(name == "test_scenario")) for name, s in splits.items()}
+    preds = {name: predict(model, s.x) for name, s in splits.items()}
+    results = {name: evaluate(model, s, per_scenario=(name == "test_scenario"), pred=preds[name])
+               for name, s in splits.items()}
     print("\n" + table(results))
 
     torch.save(model.state_dict(), OUT / "model.pt")
     (OUT / "metrics.json").write_text(json.dumps(results, indent=2) + "\n")
+    (OUT / "history.json").write_text(json.dumps(history, indent=2) + "\n")
+    dataset = REPO / cfg["dataset"]
+    for path in plot_all(history, splits, preds, results, dataset, lambda x: predict(model, torch.from_numpy(x)),
+                         load_info(dataset)["features"], OUT / "plots"):
+        print(f"plot: {path}")
     rng = np.random.default_rng(cfg["seed"])
     val_x = splits["val"].x.numpy()
     np.save(OUT / "convert_inputs.npy", val_x[rng.choice(len(val_x), min(20000, len(val_x)), replace=False)])
