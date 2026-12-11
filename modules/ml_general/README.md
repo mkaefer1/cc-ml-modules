@@ -18,7 +18,7 @@ ccEvent ─► features/ ──────────────────�
 | HLS top (ports, state table) | `cc_ext_ml_general.cpp` | Done, not synthesized yet (II must be ≤ 9) |
 | Dataset | `dataset/replay.cpp`, `dataset/build_dataset.py` | Done: replay through the feature preprocessor, interval labels (16.2 M rows from `dcqcn_base`) |
 | Training and conversion | `model/train.py`, `data.py`, `evaluate.py`, `convert.py`, `check_model.py`, `train.toml` | Done: splits by run, sampling, metrics, bit-exact conversion and module check ([training.md](../../wiki/training.md)) |
-| Network and loss | `model/network.py`, `model/loss.py` | **Placeholders** (MLP 8 → 32 → 16 → 1, MSE): to be replaced; no network installed |
+| Network and loss | `model/network.py`, `model/loss.py` | Jolanda's architecture (8 → BN → 128 → 64 → 32 → 1, BN folded after training) and asymmetric loss; no network installed |
 | Tests | `tests/tb_ml_general.cpp`, `tests/tb_model.cpp` | Module: top, log2, inference points, features, integrator (with or without network); model vs PyTorch |
 | Coyote build files | `CMakeLists.txt`, `make.tcl.in` | Pick up `model/firmware/*.cpp` once it exists |
 

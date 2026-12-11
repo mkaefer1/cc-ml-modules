@@ -10,8 +10,12 @@ point is what the expert did over the following interval:
 
     label = log2(expert rate at the next inference point / expert rate at this point), clipped to [-1, 0.25]
 
+Besides the features (model inputs), every row carries simulation metadata that only the training loss uses
+(AUX columns, never a model input): the flow's seniority (share of its bytes acknowledged), the RTT ratio
+(latest RTT / the run's base RTT), and the ECN echo of the current ACK and of the last 8 ACKs.
+
 Output (out/ml_general/dataset/<sweep>/):
-    <run id>.parquet   one row per inference point: run metadata, flow, time, rate, features, label
+    <run id>.parquet   one row per inference point: run metadata, flow, time, rate, features, label, AUX
     manifest.csv       one line per run: rows, label statistics
     dataset.json       feature names, label definition, parameters (read by training)
 
@@ -47,6 +51,15 @@ FEATURES: list[str] = [
     "t_since_infer",  # log2(cycles since the previous inference point) / 32
     "rate",           # log2(rate / line rate) / 16
 ]
+# Simulation metadata for the training loss (not model inputs)
+AUX: list[str] = [
+    "seniority",      # bytes acknowledged / flow size, in [0, 1] (ACKs so far x payload)
+    "rtt_ratio",      # latest valid RTT / the run's base RTT (smallest valid RTT of the run)
+    "ecn_curr",       # ECN echo of the ACK at this inference point (0/1)
+    "ecn_sum8",       # ECN echoes among the last 8 ACKs of the flow, this one included (0..8)
+]
+PAYLOAD_BYTES = 4096
+ECN_WINDOW = 8
 INFER_INTERVAL_CYCLES = 4096
 LABEL_MIN, LABEL_MAX = -1.0, 0.25
 
@@ -70,11 +83,43 @@ def compile_replay(coyote: Path, build: Path) -> Path:
     return exe
 
 
+def add_loss_metadata(df: pd.DataFrame, pk: pd.DataFrame) -> None:
+    """Adds the AUX columns to the inference points df (in place), from the run's sender-side rows pk."""
+    acks = pk[pk["event"] == "ACK"]
+    t = acks["time_ns"].to_numpy(np.int64)
+    rtt = acks["curr_rtt"].to_numpy(np.float64)
+    valid = (rtt > 0) & (rtt < t)          # ns-3 reports the absolute time when it lacks the send time
+    base_rtt = rtt[valid].min() if valid.any() else np.nan
+    rtt[~valid] = np.nan
+    ecn = acks["ecn"].to_numpy(np.int64)
+    sizes = pk[pk["event"] == "DATA_TX"].groupby("flow_num")["flow_size"].first()
+    ack_rows = acks.groupby("flow_num", sort=False).indices
+
+    aux = {c: np.full(len(df), np.nan) for c in AUX}
+    times = df["time_ns"].to_numpy(np.int64)
+    for flow, idx in df.groupby("flow_num", sort=False).indices.items():
+        rows = ack_rows.get(flow)
+        if rows is None:
+            continue
+        ft, fe = t[rows], ecn[rows]
+        fr = pd.Series(rtt[rows]).ffill().to_numpy()                  # latest valid RTT up to each ACK
+        j = np.searchsorted(ft, times[idx], side="right") - 1        # the ACK at (or before) the point
+        j = np.clip(j, 0, len(ft) - 1)
+        cum = np.concatenate([[0], np.cumsum(fe)])
+        aux["ecn_curr"][idx] = fe[j]
+        aux["ecn_sum8"][idx] = cum[j + 1] - cum[np.maximum(j + 1 - ECN_WINDOW, 0)]
+        aux["rtt_ratio"][idx] = fr[j] / base_rtt
+        size = sizes.get(flow, np.nan)
+        aux["seniority"][idx] = np.clip((j + 1) * PAYLOAD_BYTES / size, 0.0, 1.0) if size > 0 else np.nan
+    for c in AUX:
+        df[c] = aux[c].astype(np.float32)
+
+
 def build_run(run_dir: Path, replay: Path, out: Path) -> dict[str, Any]:
     """Replays one run and writes <out>/<run id>.parquet. Returns the manifest line."""
     meta = json.loads((run_dir / "summary.json").read_text())
     pk = pd.read_parquet(run_dir / "packets.parquet",
-                         columns=["time_ns", "flow_num", "event", "ecn", "curr_rtt", "rate_bps"])
+                         columns=["time_ns", "flow_num", "event", "ecn", "curr_rtt", "rate_bps", "flow_size"])
     pk = pk[pk["event"].isin(list(KIND))]
     pk = pk.sort_values("time_ns", kind="stable")
 
@@ -105,6 +150,7 @@ def build_run(run_dir: Path, replay: Path, out: Path) -> dict[str, Any]:
     df["dt_next_ns"] = grp["time_ns"].shift(-1) - df["time_ns"]
     df["label_raw"] = np.log2(next_rate / df["rate_bps"]).astype(np.float32)
     df = df[next_rate.notna() & (df["rate_bps"] > 0)].copy()   # the last point of a flow has no label
+    add_loss_metadata(df, pk)
     df["label"] = df["label_raw"].clip(LABEL_MIN, LABEL_MAX).astype(np.float32)
     df["dt_next_ns"] = df["dt_next_ns"].astype(np.int64)
     for c in RUN_COLUMNS:
@@ -164,6 +210,7 @@ def main() -> None:
         "module": MODULE,
         "sweep": str(sweep),
         "features": FEATURES,
+        "aux": AUX,
         "feature_format": "ap_fixed<16,1> (value * 2^15 = int16)",
         "inference_interval_cycles": INFER_INTERVAL_CYCLES,
         "label": "log2(expert rate at the next inference point / expert rate now)",

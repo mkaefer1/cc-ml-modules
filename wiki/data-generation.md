@@ -287,7 +287,8 @@ uv run python modules/ml_general/dataset/build_dataset.py out/ns3/dcqcn_base --c
 Output, `out/ml_general/dataset/<sweep>/`:
 - `<run id>.parquet`: one row per inference point with `run_id`, `scenario`, `linkDelay`, `kmin`, `kmax`,
   `pmax`, `run` (seed), `flow_num`, `time_ns`, `rate_bps`, the 8 features (float, exact values of the
-  `ap_fixed<16,1>` inputs), `dt_next_ns` (interval length), `label_raw` and `label`;
+  `ap_fixed<16,1>` inputs), `dt_next_ns` (interval length), `label_raw` and `label`, and simulation metadata for
+  the training loss only (`seniority`, `rtt_ratio`, `ecn_curr`, `ecn_sum8`, see [training.md](training.md));
 - `manifest.csv`: per run rows, flows and label statistics;
 - `dataset.json`: feature names, label definition, inference interval, clip range.
 

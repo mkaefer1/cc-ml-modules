@@ -28,6 +28,7 @@ class Split:
 
     x: torch.Tensor        # (n, n_features) float32
     y: torch.Tensor        # (n, 1) float32, the label
+    aux: torch.Tensor      # (n, n_aux) float32, simulation metadata for the loss only (dataset.json "aux")
     meta: pd.DataFrame     # scenario, linkDelay, run, ... per row
 
     def __len__(self) -> int:
@@ -61,6 +62,9 @@ def load_splits(dataset: Path, split_cfg: dict[str, Any], max_rows_per_scenario:
     scenario (uniformly over that scenario's rows)."""
     info = load_info(dataset)
     features: list[str] = info["features"]
+    aux: list[str] = info.get("aux", [])
+    if not aux:
+        raise ValueError(f"{dataset} has no aux columns (loss metadata): rebuild it with build_dataset.py")
     manifest = pd.read_csv(dataset / "manifest.csv")
     manifest = manifest[manifest["status"] == "ok"].copy()
     manifest["split"] = split_of(manifest, split_cfg)
@@ -81,6 +85,7 @@ def load_splits(dataset: Path, split_cfg: dict[str, Any], max_rows_per_scenario:
         splits[name] = Split(
             x=torch.from_numpy(df[features].to_numpy(np.float32, copy=True)),
             y=torch.from_numpy(df["label"].to_numpy(np.float32, copy=True)).unsqueeze(1),
+            aux=torch.from_numpy(df[aux].to_numpy(np.float32, copy=True)),
             meta=df[["run_id", "scenario", "linkDelay", "kmin", "run", "flow_num", "time_ns", "rate_bps"]]
             .reset_index(drop=True),
         )

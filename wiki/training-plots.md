@@ -31,6 +31,9 @@ Four panels, one value per epoch:
 | Validation: direction accuracy | share of rows where the model moves the rate in the expert's direction (down / keep / up) | high (see caveat) |
 | Validation: cuts | **recall**: when the expert cut, the share where the model also cut; **precision**: when the model cut, the share where the expert had cut | both high |
 
+A dotted line marks the start of the export fine-tune: the epochs after folding the input BatchNorm into the first
+layer (see [training.md](training.md)). A small jump at that line is the folding; the fine-tune should recover it.
+
 How to read it:
 - **Training loss still falling at the last epoch**: not converged; more epochs or a higher learning rate may help.
 - **Training loss falls, validation error rises**: overfitting.

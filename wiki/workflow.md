@@ -26,7 +26,7 @@ for the design and [ns3-integration.md](ns3-integration.md) for the simulator si
 |---|---|
 | 1 Data generation | Works: `tools/ns3_sweep.py` over the `rdma_cc` scenarios, DCQCN with Coyote's parameters, Parquet output |
 | 2 Dataset | Works: `modules/ml_general/dataset/build_dataset.py` (replay through the feature preprocessor, interval labels) |
-| 3 Training | Pipeline done (`model/train.py`: dataset, splits, sampling, metrics); network and loss are placeholders to be replaced |
+| 3 Training | Pipeline done (`model/train.py`: dataset, splits, sampling, metrics, plots); network and loss: Jolanda's (architecture, asymmetric loss) |
 | 4 Conversion | Works (`model/convert.py` + `check_model.py`, bit-exact); `model.hpp` calls the network once `firmware/` exists |
 | 5 Module code | Done: feature preprocessor, inference points, log2 action, rate integrator, network call |
 | 6 ns-3 closed loop | Build setup exists (`tools/sim_includes.py`); ns-3 CMake hook and `RdmaHw` adapter **TODO** |
@@ -76,9 +76,10 @@ uv run python modules/ml_general/model/train.py
 Trains `build_model()` from `model/network.py` with `loss_fn` from `model/loss.py` on the dataset (settings in
 `model/train.toml`): splits by run (train, val = held-out seeds, held-out scenarios, held-out link delays),
 at most 200,000 rows per scenario, metrics per split that separate the expert's cuts, keeps and increases.
-Output: `out/<module>/train/` (`model.pt`, `metrics.json`, `convert_inputs.npy`). Network and loss are
-placeholders; the network contract (input `ap_fixed<16,1>`, output y as `ap_fixed<12,2>`) is in
-[training.md](training.md).
+After training, `to_export()` folds the network's input BatchNorm into its first layer and the folded network
+is fine-tuned briefly. Output: `out/<module>/train/` (`model.pt` of the folded network, `metrics.json`, plots,
+`convert_inputs.npy`). Network and loss are Jolanda's (architecture, asymmetric loss). The network
+contract (input `ap_fixed<16,1>`, output y as `ap_fixed<12,2>`) is in [training.md](training.md).
 
 ## 4. Convert to HLS
 

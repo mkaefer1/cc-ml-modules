@@ -17,8 +17,8 @@ modules/                      one folder per CC module, self-contained (code may
     features/                 feature preprocessor: per-QP feature state, update per ccEvent, model input vector
     model/                    the model
       model.hpp               C++ entry: features -> network -> action
-      network.py              network architecture (Brevitas), build_model(): placeholder, to be replaced
-      loss.py                 loss_fn(): placeholder, to be replaced
+      network.py              network (Brevitas): Jolanda's architecture; build_model(), to_export()
+      loss.py                 build_loss(): Jolanda's asymmetric loss (or MSE)
       train.toml              training configuration (dataset, splits, sampling, epochs)
       data.py, evaluate.py    dataset loading and splits; metrics
       plots.py                plots of a training run (out/ml_general/train/plots/)

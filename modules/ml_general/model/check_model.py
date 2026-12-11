@@ -18,7 +18,7 @@ import torch
 
 from cc_ml_modules.hls_env import make_env
 from cc_ml_modules.paths import module_dir, module_of_script, out_dir
-from network import build_model
+from network import build_export_model
 
 MODULE = module_of_script(__file__)
 
@@ -52,7 +52,7 @@ def main() -> None:
         sys.exit(f"tb_model failed: {r.stderr.strip()}")
     y_cpp = np.fromfile(build / "actions.bin", dtype=np.int16).astype(np.float64) / 1024
 
-    model = build_model()
+    model = build_export_model()
     model.load_state_dict(torch.load(out / "train" / "model.pt"))
     model.eval()
     with torch.no_grad():

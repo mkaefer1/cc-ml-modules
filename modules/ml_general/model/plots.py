@@ -66,7 +66,7 @@ def _save(fig: plt.Figure, path: Path) -> Path:
     return path
 
 
-def training_curves(history: list[dict[str, float]], path: Path) -> Path:
+def training_curves(history: list[dict[str, Any]], path: Path) -> Path:
     epochs = [h["epoch"] + 1 for h in history]
     fig, axes = plt.subplots(2, 2, figsize=(10, 6.5))
     panels = [
@@ -78,9 +78,15 @@ def training_curves(history: list[dict[str, float]], path: Path) -> Path:
                                           ("val_cut_precision", "precision (expert cut when model does)",
                                            SERIES[1])], (0, 1)),
     ]
+    # First epoch of the export fine-tune (e.g. after folding the input BatchNorm), if there is one
+    ft = next((h["epoch"] + 1 for h in history if h.get("phase", "train") != "train"), None)
     for ax, title, series, ylim in panels:
         for key, label, color in series:
             ax.plot(epochs, [h[key] for h in history], color=color, label=label, marker="o", markersize=4)
+        if ft is not None:
+            ax.axvline(ft - 0.5, color=MUTED, linewidth=1, linestyle=":")
+            ax.annotate("export fine-tune", xy=(ft - 0.5, 1), xycoords=("data", "axes fraction"), xytext=(3, -10),
+                        textcoords="offset points", fontsize=7, color=TEXT_SECONDARY)
         ax.set_title(title, loc="left")
         ax.set_xlabel("epoch")
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
@@ -225,7 +231,7 @@ def flow_example(splits: dict[str, Split], dataset: Path, predict_fn: Callable[[
     return _save(fig, path)
 
 
-def plot_all(history: list[dict[str, float]], splits: dict[str, Split], preds: dict[str, np.ndarray],
+def plot_all(history: list[dict[str, Any]], splits: dict[str, Split], preds: dict[str, np.ndarray],
              results: dict[str, dict[str, Any]], dataset: Path, predict_fn: Callable[[np.ndarray], np.ndarray],
              features: list[str], out: Path) -> list[Path]:
     _style()
@@ -247,12 +253,12 @@ def main() -> None:
     from cc_ml_modules.paths import REPO, module_of_script, out_dir
     from data import load_info, load_splits
     from evaluate import evaluate, predict
-    from network import build_model
+    from network import build_export_model
 
     run = out_dir(module_of_script(__file__)) / "train"
     cfg = tomllib.loads((run / "train.toml").read_text())
     splits = load_splits(REPO / cfg["dataset"], cfg["split"], cfg["sampling"]["max_rows_per_scenario"], cfg["seed"])
-    model = build_model()
+    model = build_export_model()
     model.load_state_dict(torch.load(run / "model.pt"))
     preds = {name: predict(model, s.x) for name, s in splits.items()}
     results = {name: evaluate(model, s, pred=preds[name]) for name, s in splits.items()}

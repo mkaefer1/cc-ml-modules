@@ -2,14 +2,16 @@
 
 How a network for `ml_general` gets from the dataset into the module: training (`train.py`), conversion to HLS
 C++ (`convert.py`), and the check that the module's C++ computes exactly what PyTorch computes
-(`check_model.py`). The network and the loss are **placeholders**; the pipeline around them is complete, so a
-real model replaces `network.py` and `loss.py` and everything else stays.
+(`check_model.py`). Network and loss are Jolanda's, adapted to the module (below): her quantized MLP and her
+custom asymmetric loss, trained with AdamW, gradient clipping and a cosine schedule with warmup. A different network
+or loss replaces `network.py` or `loss.py`; everything else stays.
 
 ```
 out/ml_general/dataset/<sweep>/   ──► model/train.py ──► out/ml_general/train/{model.pt, metrics.json, convert_inputs.npy}
   (build_dataset.py)                  data.py: splits, sampling        │
-                                      network.py: build_model()        ▼
-                                      loss.py: loss_fn()          model/convert.py ──► model/firmware/ (hls4ml C++)
+                                      network.py: build_model(),       ▼
+                                        to_export() (fold input BN)
+                                      loss.py: build_loss()       model/convert.py ──► model/firmware/ (hls4ml C++)
                                       evaluate.py: metrics             │  bit-exact vs PyTorch, types checked
                                                                        ▼
                                                                   model/check_model.py: model.hpp + firmware/ vs PyTorch
@@ -32,9 +34,9 @@ uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # mod
 
 | File | Role | Replace? |
 |---|---|---|
-| `network.py` | the network, `build_model()` | **yes**: placeholder MLP 8 → 32 → 16 → 1 |
-| `loss.py` | `loss_fn(pred, target, x, weight)` | **yes**: placeholder weighted MSE |
-| `train.toml` | dataset, splits, sampling, epochs, learning rate | adjust |
+| `network.py` | the network: `build_model()`, `to_export()`, `build_export_model()` | Jolanda's architecture (8 → BN → 128 → 64 → 32 → 1) |
+| `loss.py` | `build_loss(params)` → `loss(pred, target, x, weight, aux)` | Jolanda's asymmetric loss (or MSE) |
+| `train.toml` | dataset, splits, sampling, epochs, learning rate, export fine-tune | adjust |
 | `data.py` | reads the dataset, splits by run, samples per scenario | |
 | `evaluate.py` | metrics per split | |
 | `plots.py` | plots of a training run (called by `train.py`; run alone to redraw) | |
@@ -48,7 +50,12 @@ uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # mod
 
 A replacement network must keep:
 
-- **`build_model()`** returning the `nn.Module`; `train.py`, `convert.py` and `check_model.py` only use this.
+- **Three functions**:
+  - `build_model()`: the network to train;
+  - `to_export(model)`: the network to save and convert (the *export form*, e.g. with the input BatchNorm folded
+    into the first layer); returns `model` itself if nothing changes;
+  - `build_export_model()`: an empty network of the export form, into which `convert.py`, `check_model.py` and
+    `plots.py` load the saved weights.
 - **Input:** the 8 features as float, through `input_quant()`: `ap_fixed<16,1>` with a **constant** scale
   (2^-15, not learned). That is exactly the format of the feature preprocessor, so its values pass unchanged.
   A learned input scale could drift during training and silently saturate features.
@@ -58,21 +65,106 @@ A replacement network must keep:
 - **Only layers hls4ml converts through QONNX** (`QuantLinear`, `QuantReLU`, `QuantIdentity`, …), with
   fixed-point quantizers (power-of-two scales) so that the conversion is bit-exact.
 
-Jolanda's model (10 → BN → 128 → 64 → 32 → 1, QKeras) maps onto this as Brevitas `QuantLinear` layers with
-`input_quant()`/`output_quant()` at the ends; her batch normalization on the input is not needed, because the features
-are already scaled into [-1, 1) (she used it to normalize raw values such as RTTs in ns). Her output was an absolute rate in Gbps
-with a ReLU; here it is y, which is negative for cuts, so no ReLU at the output.
+## The network: Jolanda's architecture
 
-## The loss hook (`loss.py`)
+`network.py` implements Jolanda's "finalized quantization aware neural network" (QKeras) in Brevitas:
 
-`train.py` calls `loss_fn(pred, target, x, weight)` per batch:
+| Layer | Shape | Jolanda (total, integer bits) | Here |
+|---|---|---|---|
+| input | 8 | unquantized integer vector (10 features) | `ap_fixed<16,1>`, constant scale (the module's 8 features) |
+| input_bn | 8 | folded into the downstream layer | `BatchNorm1d`, folded into dense_0 after training |
+| dense_0 | 128 | kernel (10, 2), bias (32, 24) | 10-bit weights, 32-bit bias |
+| act_0 | 128 | quantized ReLU (10, 7) | 10-bit unsigned |
+| dense_1 | 64 | kernel (10, 2), bias (10, 2) | 10-bit weights, 10-bit bias |
+| act_1 | 64 | quantized ReLU (10, 7) | 10-bit unsigned |
+| dense_2 | 32 | kernel (10, 2), bias (10, 2) | 10-bit weights, 10-bit bias |
+| act_2 | 32 | quantized ReLU (10, 7) | 10-bit unsigned |
+| output_dense | 1 | kernel (12, 8), bias (12, 8) | 12-bit weights, 12-bit bias |
+| output_relu | 1 | unquantized ReLU | none; output quantized to `ap_fixed<12,2>` |
 
-- `pred`, `target`: (batch, 1), the model's y and the label;
-- `x`: (batch, 8), the inputs, for losses that depend on the network state (e.g. Jolanda's asymmetric penalties
-  on ECN, braking and clear-pipe situations; feature names and order in `dataset.json`);
-- `weight`: (batch, 1), from `cut_weight` in `train.toml` (rows whose label is a cut).
+11,524 parameters in the export form. Differences, forced by the module's contract:
 
-It returns a scalar tensor. The placeholder is the weighted mean squared error.
+- **Inputs:** the module's 8 features, already scaled into [-1, 1), instead of her 10 raw integer features.
+- **Output:** y = log2(rate factor), negative for cuts, instead of an absolute rate in Gbps. A ReLU would
+  forbid cuts, so there is none; `output_quant()` takes its place.
+- **Integer bits:** the bit widths are hers, but Brevitas chooses the integer bits per tensor (a power-of-two
+  scale from the value range) instead of her fixed ones, which were sized for raw integer inputs (e.g. RTTs in
+  ns, activations up to 128). With normalized inputs, her fixed formats would waste most of the bits. In the
+  first conversion, the activations came out as `ufixed<10,3>` and `ufixed<10,2>` (range up to 8 or 4,
+  steps of 1/128 or 1/256).
+- **Scales per tensor** instead of QKeras' per-channel `alpha`; biases have their own power-of-two scale.
+
+**Input BatchNorm and folding:** hls4ml cannot reproduce a separate BatchNorm layer bit-exactly (its float scale
+and shift would be rounded to fixed point). The network therefore trains with a float `BatchNorm1d` on the
+quantized inputs, and `to_export()` then folds it into dense_0 ("folded into downstream layer" in her table):
+with a = γ / √(σ² + ε) and c = β − μ·a per feature, dense_0's weights become W·a and its bias b + W·c. dense_0's
+quantizers then quantize the folded values, which changes the output slightly (at most one output step in a
+test). `train.py` therefore fine-tunes the folded network for `export_finetune_epochs` (default 2) at
+`export_finetune_lr` before saving it. The features are already normalized, so the BatchNorm matters less than
+in her setup; `CcNet(input_bn=False)` trains without it.
+
+**Hardware size:** 8·128 + 128·64 + 64·32 + 32 ≈ 11,300 multiplications per inference. With the default
+ReuseFactor 4 in `convert.py`, that is about 2,800 multipliers, which is large. The module runs the model at
+most once per 16.4 µs per QP, so a much higher ReuseFactor fits the time budget and shrinks the circuit. How the
+network's latency fits into the module's event pipeline (an event every ≤ 9 cycles) is a question for synthesis
+(step 7 of the workflow).
+
+## The loss: Jolanda's asymmetric loss (`loss.py`)
+
+Mean squared error treats every error alike. For rate control, errors are not symmetric: a rate too high during
+queue buildup overflows switch buffers, a rate too low on a clear link wastes bandwidth. Jolanda's loss therefore
+penalizes errors depending on the network state, using simulation metadata that is **not** a model input:
+
+| Metadata (`aux` column) | Meaning |
+|---|---|
+| `seniority` S | share of the flow's bytes acknowledged so far (ACKs × 4 KB / flow size), 0 … 1 |
+| `rtt_ratio` R | latest valid RTT of the flow / base RTT; base RTT = the smallest valid RTT of the whole run |
+| `ecn_curr` | ECN echo on the ACK of this inference point (0/1) |
+| `ecn_sum8` | ECN echoes among the flow's last 8 ACKs (0 … 8) |
+
+`build_dataset.py` writes these columns; `data.py` loads them as `Split.aux`.
+
+Congestion flag: **C = (ecn_curr > 0 and ecn_sum8 > 2) or R > 1.38**. With `over = relu(pred − target)` (the model
+sets the rate higher than the expert) and `under = relu(target − pred)` (lower), per row:
+
+| Region | Condition | Added penalty (default multiplier) |
+|---|---|---|
+| severe congestion | C | over² × 50 |
+| early RTT buildup | R > 1.28, not C | over² × 35 |
+| standard pushing | 1.12 < R ≤ 1.28, not C | under² × 25 |
+| clear pipe | R ≤ 1.12, not C | under² × 30 + under × 20 (linear utilization bonus) |
+
+The total is `(pred − target)²` plus the region's penalty, weighted by `1 + (1 − S) × 2` (newer flows count more)
+and the sampling weight (`cut_weight`), averaged over the batch. All thresholds and multipliers are in the `[loss]`
+table of `train.toml`; `name = "mse"` switches to plain mean squared error for comparison.
+
+`train.py` builds the loss with `build_loss(params)` and calls it per batch as `loss(pred, target, x, weight, aux)`:
+`pred`, `target` (batch, 1); `x` (batch, 8) the inputs; `weight` (batch, 1); `aux` (batch, 4) the metadata above.
+
+**Training setup**, as in her work (`[train]` in `train.toml`): AdamW (`optimizer`, `weight_decay` 0.01), global
+gradient-norm clipping at 2.0 (`grad_clip`), cosine learning-rate decay with a linear warmup over the first 5 % of
+the steps (`schedule = "cosine"`, `warmup_frac`). `schedule = "step"` halves the rate every `lr_step_epochs`.
+The export fine-tune after folding uses the same setup with its own epochs and learning rate.
+
+**Differences from her setup that matter when tuning:**
+
+- **Target scale:** her target was an absolute rate in Gbps, ours is the log2 rate factor, with errors of about
+  0.01 instead of Gbps. The squared penalties scale alike; the **linear** bonus (`clear_linear`) does not and
+  weighs far more relative to them at this scale.
+- **RTT ratio:** her base RTT was a fixed 4,096 ns; ours is each run's smallest RTT, so R follows the varied link
+  delays. Her thresholds (1.12, 1.28, 1.38) are kept, but they were tuned for her scenarios. In the base dataset
+  (16.2 M rows) the regions occur as follows:
+
+  | Region | Share of rows | Expert cuts / raises in it |
+  |---|---|---|
+  | severe congestion (C) | 27.0 % | 5.2 % / 25.8 % |
+  | early RTT buildup | 5.6 % | 2.5 % / 26.3 % |
+  | standard pushing | 17.6 % | 0.9 % / 27.4 % |
+  | clear pipe | 49.8 % | 0.0 % / 31.5 % |
+
+  C comes almost entirely from R > 1.38 (27.0 %); the ECN condition alone holds for only 0.7 % of the rows, because
+  ECN echoes are sparse with the Coyote DCQCN settings. In about a quarter of the "severe congestion" rows the expert
+  still raises the rate, and the loss then pushes the model to raise less than DCQCN does there.
 
 ## Data, splits, sampling (`data.py`, `train.toml`)
 
@@ -126,7 +218,8 @@ to which problem: [training-plots.md](training-plots.md).
 
 ## Conversion (`convert.py`)
 
-1. Loads `out/ml_general/train/model.pt` and `convert_inputs.npy` (20,000 validation feature vectors).
+1. Loads `out/ml_general/train/model.pt` into `build_export_model()`, and `convert_inputs.npy` (20,000
+   validation feature vectors).
 2. Exports to QONNX, converts with hls4ml (Vitis backend, `io_parallel`, Resource strategy, ReuseFactor 4,
    U55C, 4 ns). The input port type is set to `ap_fixed<16,1,RND_CONV,SAT>`; the network function is
    `ml_general_net()`.
@@ -146,18 +239,17 @@ files (Coyote), `tools/check_hls.py` and `tools/sim_includes.py` (ns-3) pick up 
 PyTorch on the same 20,000 inputs: this covers the module's side of the chain (types, call). The module
 testbench (`tools/check_hls.py`) then runs with the network.
 
-## Pipeline check with the placeholder
+## Pipeline checks
 
-Placeholder network and loss, 2 epochs (about 1 minute per epoch on 1.6 M rows, 8 CPU cores):
+**Jolanda's architecture**, short run with the earlier MSE loss (2 epochs plus 1 export fine-tune epoch, at most
+30,000 rows per scenario): folding the
+input BatchNorm raised the validation error slightly (0.01041 → 0.01056), the fine-tune of the folded network
+brought it to 0.00970. Conversion (hls4ml vs PyTorch), `check_model.py` and the module testbench with the network:
+100 % bit-exact on 20,000 validation feature vectors. The short-run network was not kept in `model/firmware/`.
 
-| Split | MAE | direction accuracy | cut recall | cut precision | cut depth expert / model |
-|---|---|---|---|---|---|
-| train | 0.0107 | 0.30 | 0.83 | 0.44 | −0.44 / −0.30 |
-| val | 0.0106 | 0.30 | 0.83 | 0.44 | −0.43 / −0.29 |
-| test_scenario | 0.0168 | 0.30 | 0.93 | 0.42 | −0.69 / −0.54 |
-| test_delay | 0.0128 | 0.32 | 0.88 | 0.43 | −0.50 / −0.33 |
-
-These numbers only show that the pipeline works, not a model quality: the regression rarely outputs exactly 0
-(low direction accuracy, since 69 % of the labels are "keep"), and it cuts less deeply than the expert (the
-averaging effect of a squared-error regression). Conversion and `check_model.py`: 100 % bit-exact. The placeholder
-network was not kept in `model/firmware/`.
+**Asymmetric loss**, short run (3 epochs plus 1 export fine-tune epoch, at most 30,000 rows per scenario, AdamW,
+clipping, cosine schedule; about 3.5 minutes): training works. Compared with the MSE run, the model now cuts deeper
+than the expert (mean on the expert's cuts −0.58 vs. −0.43 on validation; MSE cut too shallowly, −0.28) and
+almost never misses a cut (recall 0.996), but it deviates more on keeps and raises (MAE 0.028 vs. 0.007 on keeps):
+the penalties shift its decisions in the direction the loss rewards. These are short-run numbers for the
+pipeline, not a tuned model.

@@ -1,7 +1,7 @@
 """Convert the trained network to HLS C++: PyTorch/Brevitas -> QONNX -> hls4ml, checked bit-exactly.
 
 Reads out/ml_general/train/model.pt and convert_inputs.npy (written by train.py; real feature vectors from the
-validation split) and network.build_model().
+validation split) and network.build_export_model() (the export form train.py saved).
 
     uv run python modules/ml_general/model/convert.py               -> model/firmware/ (the module's network)
     uv run python modules/ml_general/model/convert.py --no-install  -> only out/ml_general/hls_prj/
@@ -27,7 +27,7 @@ from qonnx.transformation.gemm_to_matmul import GemmToMatMul
 from qonnx.util.cleanup import cleanup_model
 
 from cc_ml_modules.paths import module_of_script, out_dir
-from network import build_model
+from network import build_export_model
 
 MODULE = module_of_script(__file__)
 OUT = out_dir(MODULE)
@@ -38,7 +38,7 @@ OUTPUT_PRECISION = "fixed<12,2"
 INPUT_PRECISION = "fixed<16,1,RND_CONV,SAT>"
 
 # 1. Load the trained model
-model = build_model()
+model = build_export_model()
 model.load_state_dict(torch.load(OUT / "train" / "model.pt"))
 model.eval()
 x_test = np.load(OUT / "train" / "convert_inputs.npy")
