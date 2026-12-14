@@ -75,6 +75,7 @@ uv run ccml deploy ml_general                   # copy into Coyote, check the re
 | Module | Coyote name | ID | Feature set | Status |
 |---|---|---|---|---|
 | [`ml_general`](modules/ml_general/) | `EXT_ML_GENERAL` | 17 | `general_v1` | Imitation of DCQCN, scenario agnostic; pipeline done, first network (Jolanda's) trained and installed |
+| [`rl_general`](modules/rl_general/) | `EXT_RL_GENERAL` | 18 | `general_v1` | Reinforcement learning, scenario agnostic; module and behaviour cloning done, RL loop to do, no policy yet |
 
 A new module: copy the folder of a module, change `module.toml` (name, ID) and the namespace in `module.hpp` /
 `model.hpp`, register it in Coyote ([workflow.md](wiki/workflow.md#register-a-new-module)), then `ccml check-hls`.

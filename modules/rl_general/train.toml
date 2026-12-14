@@ -1,0 +1,28 @@
+# Behaviour cloning of rl_general (read by `ccml train rl_general`): the starting policy for reinforcement learning,
+# trained on DCQCN's decisions. Paths relative to the repository root. See wiki/training.md.
+
+dataset = "out/datasets/general_v1/dcqcn_base"   # shared with ml_general (same feature set), built by ccml dataset
+seed = 0
+
+[split]
+val_runs = [3]
+test_scenarios = ["rdma_ml", "rdma_ml2"]
+test_link_delays = ["10us"]
+
+[sampling]
+max_rows_per_scenario = 200000
+cut_weight = 1.0
+
+[train]
+epochs = 10
+batch_size = 1024
+lr = 2e-3
+optimizer = "adamw"
+weight_decay = 0.01
+grad_clip = 2.0
+schedule = "cosine"
+warmup_frac = 0.05
+export_finetune_epochs = 0      # the training form is the export form (no BatchNorm to fold)
+
+[loss]
+name = "mse"

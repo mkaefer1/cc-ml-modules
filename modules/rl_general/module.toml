@@ -1,0 +1,9 @@
+# Definition of the module (read by ccml, see cc_ml/module.py)
+coyote = "EXT_RL_GENERAL"
+id = 18
+description = "CC external module: RL (general)"
+features = "general_v1"
+
+[action]
+min = -1.0      # at most halve the rate per inference point (as ml_general, so the BC start sees the same labels)
+max = 0.25      # at most +19 % per inference point
