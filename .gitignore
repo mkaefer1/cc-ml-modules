@@ -11,3 +11,6 @@ out/
 
 # Type checker cache
 .mypy_cache/
+
+# ns-3 build lock (machine specific)
+ns3/simulator/ns-3.39/.lock-ns3_*

@@ -1,107 +1,117 @@
 # cc-ml-modules
 
-ML congestion-control modules for the Coyote RoCE stack. Each module is trained in PyTorch with Brevitas
-(quantization-aware), converted to HLS C++ with hls4ml, tested in software and ns-3, and deployed into
-Coyote as an external CC module.
+ML congestion-control modules for the Coyote RoCE stack. Each module is a small network trained in PyTorch with
+Brevitas (quantization-aware), converted to HLS C++ with hls4ml, tested in software and ns-3, and deployed into
+Coyote as an external CC module. Everything that is not specific to one module (data generation, datasets,
+training, conversion, checks, Coyote integration, the feature sets and the rate integrator) is shared, so a new
+module is mostly its network and its `module.hpp`.
 
 ## Layout
 
 ```
-modules/                      one folder per CC module, self-contained (code may be duplicated between modules)
-  ml_general/                 EXT_ML_GENERAL, ID 17
-    README.md                 what the module is, status
-    cc_ext_ml_general.hpp     the module: per-QP state, rate integrator, step function (features -> model -> rate)
-    cc_ext_ml_general.cpp     HLS top: Coyote's stream ports and the per-QP state table
-    CMakeLists.txt            Coyote build files (used after deployment)
-    make.tcl.in
-    features/                 feature preprocessor: per-QP feature state, update per ccEvent, model input vector
-    model/                    the model
-      model.hpp               C++ entry: features -> network -> action
-      network.py              network (Brevitas): Jolanda's architecture; build_model(), to_export()
-      loss.py                 build_loss(): Jolanda's asymmetric loss (or MSE)
-      train.toml              training configuration (dataset, splits, sampling, epochs)
-      data.py, evaluate.py    dataset loading and splits; metrics
-      plots.py                plots of a training run (out/ml_general/train/plots/)
-      train.py                training
-      convert.py              hls4ml conversion, checks, installs the network into firmware/
-      check_model.py          module C++ (model.hpp + firmware/) vs PyTorch
-      firmware/               generated network (hls4ml), created by convert.py
-    dataset/
-      replay.cpp              runs features/ over a simulation's events (training data)
-      build_dataset.py        sweep -> dataset: features at inference points, labels
-    tests/
-      tb_ml_general.cpp       software testbench (tools/check_hls.py)
-      tb_model.cpp            model test (model/check_model.py)
-tools/                        work on any module (argument: module name), and data generation
-  check_hls.py                compile with g++ and run the testbench, no Vitis needed
-  sim_includes.py             build setup for ns-3 (include dirs, CMake snippet)
-  deploy.py                   copy the module's C++ into a Coyote checkout
-  ns3_sweep.py                run a sweep of ns-3 scenarios, store the logs as Parquet
-datagen/sweeps/               sweep files (TOML): scenarios x options to simulate
+cc_ml/                        Python package behind the `ccml` command (shared by all modules)
+  cli.py                      ccml <command>
+  module.py                   a module: modules/<name>/module.toml, paths, its network.py / loss.py
+  contract.py                 the shared fixed-point formats (features, action)
+  coyote/                     everything that touches a Coyote checkout
+    hls_env.py                g++ build environment (Coyote's CC interface, generated headers, hls4ml's ap_types)
+    check_hls.py, sim.py      ccml check-hls, ccml sim (ns-3 build setup)
+    deploy.py                 ccml deploy: copy into Coyote, check the registration
+    templates/                generated per module: HLS top, module_config.hpp, CMakeLists.txt, make.tcl.in
+  datagen/sweep.py            ccml sweep: ns-3 scenario sweeps -> Parquet
+  dataset/                    ccml dataset: replay a sweep through a feature set, labels
+  train/                      ccml train / plots / convert / check-model: supervised training, metrics, plots,
+                              Brevitas building blocks (quant.py), hls4ml conversion, C++ vs PyTorch check
+include/cc_ml/                shared HLS C++, copied into every deployed module
+  types.hpp                   feature_t = ap_fixed<16,1>, log2_factor_t = ap_fixed<12,2>
+  fixed_math.hpp              Mitchell log2, EWMAs, feature scaling
+  features/general_v1.hpp     feature set general_v1: per-QP feature state, inference points, 8 features
+  rate_integrator.hpp         rate *= 2^y, clamped
+  replay_main.hpp             dataset replay (g++ only)
+  tb_model_main.hpp           model test (g++ only)
+  tests/tb_cc_ml.cpp          testbench of the shared headers
+modules/<name>/               one folder per module
+  module.toml                 Coyote name, ID, feature set, action range
+  module.hpp                  the module's logic: namespace <name> { QpState, step() }
+  model.hpp                   the network call: <name>::model(features) -> y
+  network.py, loss.py         network (Brevitas) and supervised loss
+  train.toml                  training configuration
+  firmware/                   the network as HLS C++, generated by ccml convert
+  tests/tb_<name>.cpp         module testbench (HLS top, configuration)
+sweeps/                       ns-3 sweep files (TOML): scenarios x options to simulate
 ns3/                          ns-3 with the RDMA model and the rdma_cc scenarios (Jolanda's ns3_rdma, modified)
-src/cc_ml_modules/            shared Python code of the tools and scripts (paths, g++ build environment)
 wiki/                         documentation
-out/                          generated files, git-ignored: out/<module>/{dataset/, train/, hls_prj/, hls_check/, sim/},
-                              out/ns3/<sweep>/<run>/ (simulation data)
+out/                          generated, git-ignored: out/ns3/<sweep>/<run>/ (simulations),
+                              out/datasets/<feature set>/<sweep>/ (datasets, shared by modules with that feature set),
+                              out/<module>/{train/, hls_prj/, hls_check/, check_model/, sim/}
 ```
 
 ## Commands
 
 ```
-uv sync
-
-# Model (per module)
-uv run python modules/ml_general/model/train.py                  # -> out/ml_general/train/ (model.pt, metrics.json, plots/)
-uv run python modules/ml_general/model/convert.py                # -> modules/ml_general/model/firmware/
-uv run python modules/ml_general/model/convert.py --synth        # + Vitis HLS synthesis report
-uv run python modules/ml_general/model/check_model.py --coyote ~/git/eth/Coyote   # module C++ vs PyTorch
+uv sync                                         # installs the ccml command into the project's environment
+export CCML_COYOTE=~/git/eth/Coyote             # or pass --coyote to every command that builds C++
+uv run ccml list                                # modules, their IDs, feature sets, whether they have a network
 
 # Training data (ns-3, DCQCN with Coyote's parameters)
-uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml     # -> out/ns3/dcqcn_base/
+uv run ccml sweep sweeps/dcqcn_base.toml                    # -> out/ns3/dcqcn_base/
 
-# Dataset (per module): replay a sweep through the module's feature preprocessor
-uv run python modules/ml_general/dataset/build_dataset.py out/ns3/dcqcn_base --coyote ~/git/eth/Coyote
+# Dataset of a module's feature set: replay a sweep through it
+uv run ccml dataset ml_general out/ns3/dcqcn_base          # -> out/datasets/general_v1/dcqcn_base/
 
-# Module C++ (any module)
-uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # g++ build + testbench
-uv run python tools/sim_includes.py ml_general --coyote ~/git/eth/Coyote   # ns-3 build setup
-uv run python tools/deploy.py ml_general --coyote ~/git/eth/Coyote         # copy into Coyote
+# Network
+uv run ccml train ml_general                    # -> out/ml_general/train/ (model.pt, metrics.json, plots/)
+uv run ccml convert ml_general                  # -> modules/ml_general/firmware/ (--synth: + Vitis HLS report)
+uv run ccml check-model ml_general              # module C++ model vs PyTorch, bit for bit
+
+# Module C++ and Coyote
+uv run ccml check-hls ml_general                # g++ build + testbenches
+uv run ccml sim ml_general                      # ns-3 build setup -> out/ml_general/sim/
+uv run ccml deploy ml_general                   # copy into Coyote, check the registration
 ```
 
 ## Modules
 
-| Module | Coyote name | ID | Status |
-|---|---|---|---|
-| [`ml_general`](modules/ml_general/) | `EXT_ML_GENERAL` | 17 | Features, rate integrator, dataset, training and conversion pipeline done; network to be designed (behaves like `EXT_IDENTITY`) |
+| Module | Coyote name | ID | Feature set | Status |
+|---|---|---|---|---|
+| [`ml_general`](modules/ml_general/) | `EXT_ML_GENERAL` | 17 | `general_v1` | Imitation of DCQCN, scenario agnostic; pipeline done, first network (Jolanda's) trained and installed |
+
+A new module: copy the folder of a module, change `module.toml` (name, ID) and the namespace in `module.hpp` /
+`model.hpp`, register it in Coyote ([workflow.md](wiki/workflow.md#register-a-new-module)), then `ccml check-hls`.
 
 ## Deployment to Coyote
 
-**This repository is the source of truth.** `tools/deploy.py` copies a module's C++ (top, build files,
-`features/`, `model/model.hpp`, `model/firmware/`, keeping the folder structure; not `dataset/`) to
-`hw/services/network/hls/cc_ext/<module>/` in Coyote. Python, tests and READMEs are not copied. The copy is
-replaced on every deploy and carries a `DEPLOYED.md` marker with the source revision; never edit it in
-Coyote. Afterwards commit the copy in the network-stack submodule and bump the submodule in Coyote.
+**This repository is the source of truth.** `ccml deploy <module>` writes
+`hw/services/network/hls/cc_ext/<module>/` in Coyote: the module's C++ (`module.hpp`, `model.hpp`, `firmware/`),
+the shared headers (`cc_ml/`), and the files generated from `module.toml` (HLS top `cc_ext_<module>.cpp`,
+`module_config.hpp`, `CMakeLists.txt`, `make.tcl.in`). Python, configs and tests are not copied. The copy is
+replaced on every deploy and carries a `DEPLOYED.md` marker with the source revision; never edit it in Coyote.
+Afterwards commit the copy in the network-stack submodule and bump the submodule in Coyote. Deploy lists what is
+missing if the module is not registered in Coyote yet.
 
-The module code includes Coyote's CC interface (`ib_transport_protocol/cc/cc_types.hpp`) through the
-include path `<Coyote>/hw/services/network/hls`, so it always builds against the checkout it is used with.
+The C++ includes Coyote's CC interface (`ib_transport_protocol/cc/cc_types.hpp`) through the include path
+`<Coyote>/hw/services/network/hls`, so it always builds against the checkout it is used with.
 
 ## Rules
 
 - **Only Coyote's interface:** module code uses `cc_types.hpp` and `rocev2_config.hpp` and their constants
   (`MAX_QPS`, `CC_LINE_RATE_MBPS`, …) instead of literal values, no other stack headers.
 - **No `static` state in the logic:** state lives in explicit structs passed by reference, so the same code
-  runs in HLS, ns-3 and the dataset replay. Only the HLS top keeps a static table.
-- **Features must fit the input format** (`ap_fixed<16,1>`, range [-1, 1)): scale them with powers of two,
-  identically in the feature preprocessor and the training data.
-- **The hls4ml input port type equals the Brevitas input quantizer** (`convert.py`), otherwise float inputs
-  are rounded differently and the C++ no longer matches PyTorch bit for bit.
+  runs in HLS, ns-3 and the dataset replay. Only the generated HLS top keeps a static table.
+- **Feature sets are frozen:** trained networks and datasets depend on a feature set bit for bit, so a change in
+  its behavior is a new feature set (`general_v2`, …), never an edit of an existing one.
+- **Features fit the input format** (`ap_fixed<16,1>`, range [-1, 1)): scaled with powers of two in the feature
+  set, so training data and hardware see identical values.
+- **The hls4ml port types equal the Brevitas quantizers** (`cc_ml/contract.py`, `cc_ml/train/quant.py`), otherwise
+  float inputs are rounded differently and the C++ no longer matches PyTorch bit for bit.
 
 ## Documentation
 
-- [`workflow.md`](wiki/workflow.md): end-to-end workflow from ns-3 data to the hardware run, with status
+- [`workflow.md`](wiki/workflow.md): end-to-end workflow from ns-3 data to the hardware run, with status;
+  registering a new module in Coyote
 - [`data-generation.md`](wiki/data-generation.md): training data in ns-3: approach, scenario options, sweeps, output
 - [`model-design.md`](wiki/model-design.md): RTT invariance, window features and live inference (design)
 - [`training.md`](wiki/training.md): training, conversion and integration of the network; the network contract
 - [`training-plots.md`](wiki/training-plots.md): what each training plot shows and how to read it
-- [`convert-output.md`](wiki/convert-output.md): what `convert.py` produces and how it gets into Coyote
+- [`convert-output.md`](wiki/convert-output.md): what `ccml convert` produces and how it gets into Coyote
 - [`ns3-integration.md`](wiki/ns3-integration.md): which parts of a module run in ns-3, build setup, adapter

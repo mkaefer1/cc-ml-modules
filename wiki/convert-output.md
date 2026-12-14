@@ -1,7 +1,7 @@
-# What `convert.py` produces
+# What `ccml convert` produces
 
-`modules/<module>/model/convert.py` produces two kinds of output: **files in `out/<module>/`** and a **check printed to
-the terminal**. It then installs the generated network into the module (`modules/<module>/model/firmware/`).
+`ccml convert <module>` (`cc_ml/train/convert.py`) produces two kinds of output: **files in `out/<module>/`** and a **check printed to
+the terminal**. It then installs the generated network into the module (`modules/<module>/firmware/`).
 The examples below are from an early toy model of `ml_general` (4 inputs in `ap_fixed<8,1>`); the current
 module uses 8 inputs in `ap_fixed<16,1>` and an `ap_fixed<12,2>` output (see [training.md](training.md)). The
 network function is named `<module>_net()`.
@@ -61,14 +61,14 @@ The other files in `firmware/`:
   and a 4 ns clock (250 MHz). `--synth` runs this script: C synthesis (`csynth_design`), then
   `export_design` packages the hardware as a Vivado IP.
 - **`ml_general_net_test.cpp`, `tb_data/`**: a C++ testbench for Vitis' own simulation. `tb_data/` is empty
-  because `convert.py` does not pass test data to hls4ml. The check in `convert.py` covers this instead.
+  because `ccml convert` does not pass test data to hls4ml. The check in `ccml convert` covers this instead.
 - **`ml_general_net_bridge.cpp`, `build_lib.sh`**: the glue that lets Python call the C++ for `predict()`.
 - **`hls4ml_config.yml`**: the complete configuration that was used, for reproducing the build.
 - **`vivado_synth.tcl`, `build_opt.tcl`**: optional extra steps (logic synthesis in Vivado, build options).
 
 ## 3. The check in the terminal
 
-`convert.py` runs the 20,000 test samples through both the PyTorch model and the compiled C++ and
+`ccml convert` runs the 20,000 test samples through both the PyTorch model and the compiled C++ and
 compares the results:
 
 ```
@@ -89,9 +89,9 @@ in cycles, II, LUT/FF/DSP/BRAM usage) and, under `solution1/impl/ip/`, the expor
 ## How this gets into Coyote
 
 **The exported IP is not used directly.** Instead, `firmware/` (the C++ source) is compiled together
-with the module's own C++. `convert.py` copies `out/<module>/hls_prj/firmware/` (without hls4ml's `ap_types`
-and the `.so` files) to `modules/<module>/model/firmware/`, where `model/model.hpp` calls the network and the
-module's build files pick it up. `tools/deploy.py` copies the module, firmware included, to
+with the module's own C++. `ccml convert` copies `out/<module>/hls_prj/firmware/` (without hls4ml's `ap_types`
+and the `.so` files) to `modules/<module>/firmware/`, where `model.hpp` calls the network and the
+module's build files pick it up. `ccml deploy` copies the module, firmware included, to
 `hw/services/network/hls/cc_ext/<module>/` in Coyote.
 Roughly:
 

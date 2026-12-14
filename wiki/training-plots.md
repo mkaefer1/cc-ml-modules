@@ -1,7 +1,7 @@
 # Reading the training plots
 
-`modules/ml_general/model/train.py` writes six plots to `out/ml_general/train/plots/` at the end of training
-(`plots.py` redraws them from the last run). This page explains what each one shows, how to read it, what a good
+`ccml train` writes six plots to `out/ml_general/train/plots/` at the end of training
+(`ccml plots ml_general` redraws them from the last run). This page explains what each one shows, how to read it, what a good
 result looks like and which patterns point to which problem. How the plots are produced is in
 [training.md](training.md).
 

@@ -5,7 +5,7 @@ expert in ns-3, over many variations of Jolanda's `rdma_cc` scenarios. This page
 data looks the way it does) and the implementation (how to run it, what comes out).
 
 ```
-datagen/sweeps/*.toml ──► tools/ns3_sweep.py ──► ns-3 scenario binaries (parallel)
+sweeps/*.toml ──► ccml sweep (cc_ml/datagen/sweep.py) ──► ns-3 scenario binaries (parallel)
    scenarios × options        build, run, convert        rdma-scenario-common.h: options, Coyote DCQCN
                                     │
                                     ▼
@@ -13,8 +13,8 @@ datagen/sweeps/*.toml ──► tools/ns3_sweep.py ──► ns-3 scenario binar
                     out/ns3/<sweep>/manifest.csv
                                     │
                                     ▼
-                    modules/<module>/dataset/build_dataset.py: replay the events through the module's
-                    feature preprocessor -> out/<module>/dataset/<sweep>/<run id>.parquet (features, label)
+                    ccml dataset <module> (cc_ml/dataset/build.py): replay the events through the module's
+                    feature set -> out/datasets/<feature set>/<sweep>/<run id>.parquet (features, label_raw)
 ```
 
 ## 1. Approach
@@ -196,15 +196,15 @@ ns-3.39's wrapper does not work with Python 3.14+, and inside `ns3/simulator/ns-
 own `pyproject.toml` (its Python bindings packaging) and create a separate environment there.
 `ns3/simulator/ns-3.39/configure.sh` configures the build the same way.
 
-### Sweep runner: `tools/ns3_sweep.py`
+### Sweep runner: `ccml sweep` (`cc_ml/datagen/sweep.py`)
 
 ```
-uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml                 # whole sweep
-uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml --dry-run       # list the runs
-uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml --filter many_to_one --limit 3
+uv run ccml sweep sweeps/dcqcn_base.toml                 # whole sweep
+uv run ccml sweep sweeps/dcqcn_base.toml --dry-run       # list the runs
+uv run ccml sweep sweeps/dcqcn_base.toml --filter many_to_one --limit 3
 ```
 
-1. Reads a **sweep file** (`datagen/sweeps/*.toml`): name, ns-3 folder, output folder, parallelism, options for
+1. Reads a **sweep file** (`sweeps/*.toml`): name, ns-3 folder, output folder, parallelism, options for
    every run (`[fixed]`) and the lists to combine (`[matrix]`). Every combination is one run; a list of
    tables (like `ecn`) sets several options together.
 2. Builds the scenarios once (`./ns3 build`), then runs the binaries directly, one per CPU core.
@@ -212,7 +212,7 @@ uv run python tools/ns3_sweep.py datagen/sweeps/dcqcn_base.toml --filter many_to
 4. Skips runs whose `summary.json` says `ok`, so an interrupted sweep continues (`--force` reruns).
 5. Writes `manifest.csv` with one line per run.
 
-`datagen/sweeps/dcqcn_base.toml`: 11 scenarios × link delay {0.5, 1, 2, 5, 10 µs} × ECN {50/250 KB, p 0.5;
+`sweeps/dcqcn_base.toml`: 11 scenarios × link delay {0.5, 1, 2, 5, 10 µs} × ECN {50/250 KB, p 0.5;
 100/400 KB, p 0.2} × runs {1, 2, 3} = **330 runs**.
 
 First complete run of this sweep (8 cores): all 330 runs ok, about 5 minutes (2,325 s of simulation in
@@ -268,14 +268,20 @@ out/ns3/<sweep>/
 - The first ACKs of a flow see no history; the dataset builder handles the warm-up like the hardware does.
 - Check `manifest.csv` before use: status, ECN share (no marks means nothing to learn about congestion).
 
-### Dataset: `modules/ml_general/dataset/build_dataset.py`
+### Dataset: `ccml dataset` (`cc_ml/dataset/build.py`)
 
 ```
-uv run python modules/ml_general/dataset/build_dataset.py out/ns3/dcqcn_base --coyote ~/git/eth/Coyote
+uv run ccml dataset ml_general out/ns3/dcqcn_base
 ```
 
-1. Compiles `dataset/replay.cpp` with g++ (environment from `src/cc_ml_modules/hls_env.py`). The replay includes
-   the module's `features/features.hpp`, the same code as on the FPGA and in ns-3.
+The dataset belongs to a **feature set**, not to a module: the module argument only selects the feature set
+(`module.toml`), and every module with that feature set (e.g. `ml_general` and `rl_general`, both `general_v1`)
+trains on the same files. Each module clips `label_raw` to its own action range when it trains.
+
+1. Compiles `include/cc_ml/replay_main.hpp` for the feature set with g++ (environment from
+   `cc_ml/coyote/hls_env.py`) into `out/datasets/<feature set>/.build/replay`. The replay includes
+   `include/cc_ml/features/<feature set>.hpp`, the same code as on the FPGA and in ns-3, and reports the feature
+   names itself (`replay --info`).
 2. Per run (in parallel): the sender-side rows (`DATA_TX`, `ACK`, `NACK`) in time order go to the replay. Per
    flow it calls INIT at the flow's first row, turns every ACK/NACK into a `ccEvent` (times and RTT in 4 ns
    cycles, `ece` from the ECN echo, `rtt_valid` false for ns-3's garbage RTTs) and, at every inference point,
@@ -284,15 +290,17 @@ uv run python modules/ml_general/dataset/build_dataset.py out/ns3/dcqcn_base --c
 3. The label of a point is computed from the expert's rate at the next point of the same flow; the last point
    of a flow has none and is dropped.
 
-Output, `out/ml_general/dataset/<sweep>/`:
+Output, `out/datasets/general_v1/<sweep>/`:
 - `<run id>.parquet`: one row per inference point with `run_id`, `scenario`, `linkDelay`, `kmin`, `kmax`,
   `pmax`, `run` (seed), `flow_num`, `time_ns`, `rate_bps`, the 8 features (float, exact values of the
-  `ap_fixed<16,1>` inputs), `dt_next_ns` (interval length), `label_raw` and `label`, and simulation metadata for
-  the training loss only (`seniority`, `rtt_ratio`, `ecn_curr`, `ecn_sum8`, see [training.md](training.md));
+  `ap_fixed<16,1>` inputs), `dt_next_ns` (interval length), `label_raw`, and simulation metadata for
+  losses and rewards only (`seniority`, `rtt_ratio`, `ecn_curr`, `ecn_sum8`, see [training.md](training.md));
 - `manifest.csv`: per run rows, flows and label statistics;
-- `dataset.json`: feature names, label definition, inference interval, clip range.
+- `dataset.json`: feature set, feature names, label definition, inference interval.
 
-Features of `ml_general` (`features/features.hpp`), all scale free and in [-1, 1) as `ap_fixed<16,1>`:
+Datasets built before the restructure also have a `label` column (clipped to [-1, 0.25]); training ignores it.
+
+Features of the feature set `general_v1` (`include/cc_ml/features/general_v1.hpp`), all scale free and in [-1, 1) as `ap_fixed<16,1>`:
 
 | # | Name | Definition |
 |---|---|---|
@@ -321,7 +329,6 @@ balance them when training.
 
 ### Next steps
 
-- **Training:** the pipeline is in place (see [training.md](training.md)); the network and its loss are to be
-  designed.
+- **Training:** the pipeline is in place (see [training.md](training.md)).
 - **More variety:** senders and flow sizes as options; further sweep files.
 - **DAgger:** the same sweep files with the trained model in ns-3 (closed loop), DCQCN as a shadow expert.

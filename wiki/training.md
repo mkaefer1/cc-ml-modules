@@ -1,50 +1,56 @@
 # Training, conversion and integration of the network (ml_general)
 
-How a network for `ml_general` gets from the dataset into the module: training (`train.py`), conversion to HLS
-C++ (`convert.py`), and the check that the module's C++ computes exactly what PyTorch computes
-(`check_model.py`). Network and loss are Jolanda's, adapted to the module (below): her quantized MLP and her
+How a network for `ml_general` gets from the dataset into the module: training (`ccml train`), conversion to HLS
+C++ (`ccml convert`), and the check that the module's C++ computes exactly what PyTorch computes
+(`ccml check-model`). The pipeline is shared by all modules (`cc_ml/train/`); only the network, the loss and the
+training configuration belong to the module. Network and loss are Jolanda's, adapted to the module (below): her quantized MLP and her
 custom asymmetric loss, trained with AdamW, gradient clipping and a cosine schedule with warmup. A different network
 or loss replaces `network.py` or `loss.py`; everything else stays.
 
 ```
-out/ml_general/dataset/<sweep>/   ──► model/train.py ──► out/ml_general/train/{model.pt, metrics.json, convert_inputs.npy}
-  (build_dataset.py)                  data.py: splits, sampling        │
-                                      network.py: build_model(),       ▼
-                                        to_export() (fold input BN)
-                                      loss.py: build_loss()       model/convert.py ──► model/firmware/ (hls4ml C++)
-                                      evaluate.py: metrics             │  bit-exact vs PyTorch, types checked
-                                                                       ▼
-                                                                  model/check_model.py: model.hpp + firmware/ vs PyTorch
-                                                                       │
-                                                                       ▼
-                                                    tools/check_hls.py, tools/deploy.py, ns-3 (sim_includes.py)
+out/datasets/general_v1/<sweep>/ ──► ccml train ──► out/ml_general/train/{model.pt, metrics.json, convert_inputs.npy}
+  (ccml dataset)                       data.py: splits, sampling, labels clipped to the action range
+                                       modules/ml_general/network.py: build_model(), to_export() (fold input BN)
+                                       modules/ml_general/loss.py: build_loss()
+                                       evaluate.py: metrics              │
+                                                                         ▼
+                                                    ccml convert ──► modules/ml_general/firmware/ (hls4ml C++)
+                                                                         │  bit-exact vs PyTorch, types checked
+                                                                         ▼
+                                                    ccml check-model: model.hpp + firmware/ vs PyTorch
+                                                                         │
+                                                                         ▼
+                                                    ccml check-hls, ccml deploy, ns-3 (ccml sim)
 ```
 
 ## Commands
 
 ```
-uv run python modules/ml_general/model/train.py                            # train, evaluate, plot
-uv run python modules/ml_general/model/plots.py                            # redraw the plots of the last run
-uv run python modules/ml_general/model/convert.py                          # -> model/firmware/
-uv run python modules/ml_general/model/check_model.py --coyote ~/git/eth/Coyote
-uv run python tools/check_hls.py ml_general --coyote ~/git/eth/Coyote      # module testbench, with the network
+uv run ccml train ml_general                 # train, evaluate, plot
+uv run ccml plots ml_general                 # redraw the plots of the last run
+uv run ccml convert ml_general               # -> modules/ml_general/firmware/
+uv run ccml check-model ml_general
+uv run ccml check-hls ml_general             # testbenches, with the network
 ```
 
-## Files (`modules/ml_general/model/`)
+## Files
+
+In `modules/ml_general/` (the module's own) and `cc_ml/train/` (shared by all modules):
 
 | File | Role | Replace? |
 |---|---|---|
-| `network.py` | the network: `build_model()`, `to_export()`, `build_export_model()` | Jolanda's architecture (8 → BN → 128 → 64 → 32 → 1) |
-| `loss.py` | `build_loss(params)` → `loss(pred, target, x, weight, aux)` | Jolanda's asymmetric loss (or MSE) |
-| `train.toml` | dataset, splits, sampling, epochs, learning rate, export fine-tune | adjust |
-| `data.py` | reads the dataset, splits by run, samples per scenario | |
-| `evaluate.py` | metrics per split | |
-| `plots.py` | plots of a training run (called by `train.py`; run alone to redraw) | |
-| `train.py` | training loop, writes `out/ml_general/train/` | |
-| `convert.py` | Brevitas → QONNX → hls4ml, checks, installs `firmware/` | |
-| `check_model.py` | module C++ model vs PyTorch | |
-| `model.hpp` | C++ entry: calls the network if `firmware/` exists, else y = 0 | |
-| `firmware/` | generated by `convert.py` (not present until a network is converted) | generated |
+| `modules/ml_general/network.py` | the network: `build_model()`, `to_export()`, `build_export_model()` | Jolanda's architecture (8 → BN → 128 → 64 → 32 → 1) |
+| `modules/ml_general/loss.py` | `build_loss(params)` → `loss(pred, target, x, weight, aux)` | Jolanda's asymmetric loss (or MSE) |
+| `modules/ml_general/train.toml` | dataset, splits, sampling, epochs, learning rate, export fine-tune | adjust |
+| `modules/ml_general/model.hpp` | C++ entry: calls the network if `firmware/` exists, else y = 0 | |
+| `modules/ml_general/firmware/` | generated by `ccml convert` (not present until a network is converted) | generated |
+| `cc_ml/train/quant.py` | Brevitas building blocks: `input_quant()`, `output_quant()`, `qlinear()`, `qrelu()` | |
+| `cc_ml/train/data.py` | reads the dataset, splits by run, samples per scenario, clips labels | |
+| `cc_ml/train/evaluate.py` | metrics per split | |
+| `cc_ml/train/plots.py` | plots of a training run (called by `ccml train`; `ccml plots` redraws) | |
+| `cc_ml/train/supervised.py` | training loop (`ccml train`), writes `out/<module>/train/` | |
+| `cc_ml/train/convert.py` | Brevitas → QONNX → hls4ml, checks, installs `firmware/` (`ccml convert`) | |
+| `cc_ml/train/check_model.py` | module C++ model vs PyTorch (`ccml check-model`) | |
 
 ## The network contract (`network.py`)
 
@@ -54,13 +60,13 @@ A replacement network must keep:
   - `build_model()`: the network to train;
   - `to_export(model)`: the network to save and convert (the *export form*, e.g. with the input BatchNorm folded
     into the first layer); returns `model` itself if nothing changes;
-  - `build_export_model()`: an empty network of the export form, into which `convert.py`, `check_model.py` and
-    `plots.py` load the saved weights.
+  - `build_export_model()`: an empty network of the export form, into which `ccml convert`, `ccml check-model` and
+    `ccml plots` load the saved weights.
 - **Input:** the 8 features as float, through `input_quant()`: `ap_fixed<16,1>` with a **constant** scale
   (2^-15, not learned). That is exactly the format of the feature preprocessor, so its values pass unchanged.
   A learned input scale could drift during training and silently saturate features.
 - **Output:** one value y = log2(rate factor) through `output_quant()`: `ap_fixed<12,2>` with a constant scale
-  (2^-10, range [-2, 2)), the action type of `model.hpp`. `convert.py` stops if the converted network's output
+  (2^-10, range [-2, 2)), the action type of `model.hpp`. `ccml convert` stops if the converted network's output
   type differs.
 - **Only layers hls4ml converts through QONNX** (`QuantLinear`, `QuantReLU`, `QuantIdentity`, …), with
   fixed-point quantizers (power-of-two scales) so that the conversion is bit-exact.
@@ -99,12 +105,12 @@ and shift would be rounded to fixed point). The network therefore trains with a 
 quantized inputs, and `to_export()` then folds it into dense_0 ("folded into downstream layer" in her table):
 with a = γ / √(σ² + ε) and c = β − μ·a per feature, dense_0's weights become W·a and its bias b + W·c. dense_0's
 quantizers then quantize the folded values, which changes the output slightly (at most one output step in a
-test). `train.py` therefore fine-tunes the folded network for `export_finetune_epochs` (default 2) at
+test). `ccml train` therefore fine-tunes the folded network for `export_finetune_epochs` (default 2) at
 `export_finetune_lr` before saving it. The features are already normalized, so the BatchNorm matters less than
 in her setup; `CcNet(input_bn=False)` trains without it.
 
 **Hardware size:** 8·128 + 128·64 + 64·32 + 32 ≈ 11,300 multiplications per inference. With the default
-ReuseFactor 4 in `convert.py`, that is about 2,800 multipliers, which is large. The module runs the model at
+ReuseFactor 4 in `cc_ml/train/convert.py`, that is about 2,800 multipliers, which is large. The module runs the model at
 most once per 16.4 µs per QP, so a much higher ReuseFactor fits the time budget and shrinks the circuit. How the
 network's latency fits into the module's event pipeline (an event every ≤ 9 cycles) is a question for synthesis
 (step 7 of the workflow).
@@ -122,7 +128,7 @@ penalizes errors depending on the network state, using simulation metadata that 
 | `ecn_curr` | ECN echo on the ACK of this inference point (0/1) |
 | `ecn_sum8` | ECN echoes among the flow's last 8 ACKs (0 … 8) |
 
-`build_dataset.py` writes these columns; `data.py` loads them as `Split.aux`.
+`ccml dataset` writes these columns; `cc_ml/train/data.py` loads them as `Split.aux`.
 
 Congestion flag: **C = (ecn_curr > 0 and ecn_sum8 > 2) or R > 1.38**. With `over = relu(pred − target)` (the model
 sets the rate higher than the expert) and `under = relu(target − pred)` (lower), per row:
@@ -138,7 +144,7 @@ The total is `(pred − target)²` plus the region's penalty, weighted by `1 + (
 and the sampling weight (`cut_weight`), averaged over the batch. All thresholds and multipliers are in the `[loss]`
 table of `train.toml`; `name = "mse"` switches to plain mean squared error for comparison.
 
-`train.py` builds the loss with `build_loss(params)` and calls it per batch as `loss(pred, target, x, weight, aux)`:
+`ccml train` builds the loss with `build_loss(params)` and calls it per batch as `loss(pred, target, x, weight, aux)`:
 `pred`, `target` (batch, 1); `x` (batch, 8) the inputs; `weight` (batch, 1); `aux` (batch, 4) the metadata above.
 
 **Training setup**, as in her work (`[train]` in `train.toml`): AdamW (`optimizer`, `weight_decay` 0.01), global
@@ -166,7 +172,7 @@ The export fine-tune after folding uses the same setup with its own epochs and l
   ECN echoes are sparse with the Coyote DCQCN settings. In about a quarter of the "severe congestion" rows the expert
   still raises the rate, and the loss then pushes the model to raise less than DCQCN does there.
 
-## Data, splits, sampling (`data.py`, `train.toml`)
+## Data, splits, sampling (`cc_ml/train/data.py`, `train.toml`)
 
 Splits are by run, never by row (neighbouring rows of a flow are almost identical):
 
@@ -181,10 +187,13 @@ Each split keeps at most `max_rows_per_scenario` rows per scenario (default 200,
 scenarios do not dominate. With the base dataset: train 1.6 M, val 1.55 M, test_scenario 0.4 M, test_delay
 1.53 M rows; labels about 29 % up, 69 % keep, 1.5–1.7 % down in every split.
 
-## Metrics (`evaluate.py`)
+The dataset stores the expert's raw decision (`label_raw`); the label y is `label_raw` clipped to the module's
+action range (`module.toml`, [-1, 0.25] for `ml_general`), so modules with the same feature set share one dataset.
+
+## Metrics (`cc_ml/train/evaluate.py`)
 
 About 69 % of the labels are "keep", so the mean error alone is misleading (a model that always keeps the rate
-scores well on it). Per split, `train.py` prints and stores (`metrics.json`, per scenario for `test_scenario`):
+scores well on it). Per split, `ccml train` prints and stores (`metrics.json`, per scenario for `test_scenario`):
 
 | Metric | Meaning |
 |---|---|
@@ -198,9 +207,9 @@ scores well on it). Per split, `train.py` prints and stores (`metrics.json`, per
 Offline metrics only show how well the network imitates single decisions. Whether it works as a congestion
 controller shows only in closed loop (ns-3, then hardware).
 
-## Plots (`plots.py`)
+## Plots (`cc_ml/train/plots.py`)
 
-`train.py` writes PNG plots to `out/ml_general/train/plots/` at the end of training (`plots.py` alone redraws
+`ccml train` writes PNG plots to `out/ml_general/train/plots/` at the end of training (`ccml plots` redraws
 them from the last run's `model.pt`, `history.json` and `train.toml`):
 
 | Plot | Shows |
@@ -216,7 +225,7 @@ The flow example is teacher-forced like the dataset: every point starts from the
 single decisions, not the closed loop (that is the ns-3 test). How to read each plot and which patterns point
 to which problem: [training-plots.md](training-plots.md).
 
-## Conversion (`convert.py`)
+## Conversion (`ccml convert`)
 
 1. Loads `out/ml_general/train/model.pt` into `build_export_model()`, and `convert_inputs.npy` (20,000
    validation feature vectors).
@@ -225,27 +234,30 @@ to which problem: [training-plots.md](training-plots.md).
    `ml_general_net()`.
 3. Compiles hls4ml's C++ with g++ and compares with PyTorch on the 20,000 inputs. **Stops** unless all outputs
    are identical and the output type is `ap_fixed<12,2>`.
-4. Installs `out/ml_general/hls_prj/firmware/` into `model/firmware/` (without hls4ml's `ap_types` and the g++
+4. Installs `out/ml_general/hls_prj/firmware/` into `firmware/` (without hls4ml's `ap_types` and the g++
    libraries). `--no-install` skips this, `--synth` additionally runs Vitis HLS synthesis.
 
-## Integration (`model.hpp`, `check_model.py`)
+The port formats are shared by all modules (`cc_ml/contract.py`, C++ `include/cc_ml/types.hpp`); every network
+starts with `quant.input_quant()` and ends with `quant.output_quant()`.
+
+## Integration (`model.hpp`, `ccml check-model`)
 
 `model.hpp` includes `firmware/ml_general_net.h` if it exists (`__has_include`) and calls the network with the
 feature vector; the types match, so the conversions are exact. Without `firmware/`, the model returns y = 0
 and the module keeps the rate. No code change is needed when a network is (re)converted: the module's build
-files (Coyote), `tools/check_hls.py` and `tools/sim_includes.py` (ns-3) pick up `firmware/` automatically.
+files (Coyote), `ccml check-hls` and `ccml sim` (ns-3) pick up `firmware/` automatically.
 
-`check_model.py` compiles `tests/tb_model.cpp` (feature vectors → `ml_general_model()` → y) and compares with
+`ccml check-model` compiles `include/cc_ml/tb_model_main.hpp` for the module (feature vectors → `ml_general::model()` → y) and compares with
 PyTorch on the same 20,000 inputs: this covers the module's side of the chain (types, call). The module
-testbench (`tools/check_hls.py`) then runs with the network.
+testbench (`ccml check-hls`) then runs with the network.
 
 ## Pipeline checks
 
 **Jolanda's architecture**, short run with the earlier MSE loss (2 epochs plus 1 export fine-tune epoch, at most
 30,000 rows per scenario): folding the
 input BatchNorm raised the validation error slightly (0.01041 → 0.01056), the fine-tune of the folded network
-brought it to 0.00970. Conversion (hls4ml vs PyTorch), `check_model.py` and the module testbench with the network:
-100 % bit-exact on 20,000 validation feature vectors. The short-run network was not kept in `model/firmware/`.
+brought it to 0.00970. Conversion (hls4ml vs PyTorch), `ccml check-model` and the module testbench with the network:
+100 % bit-exact on 20,000 validation feature vectors. The short-run network was not kept in `firmware/`.
 
 **Asymmetric loss**, short run (3 epochs plus 1 export fine-tune epoch, at most 30,000 rows per scenario, AdamW,
 clipping, cosine schedule; about 3.5 minutes): training works. Compared with the MSE run, the model now cuts deeper

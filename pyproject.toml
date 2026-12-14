@@ -20,9 +20,17 @@ dependencies = [
     "torch>=2.15.0",
 ]
 
+[project.scripts]
+ccml = "cc_ml.cli:main"
+
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# The package is cc_ml/ at the repository root (no src/ folder)
+module-name = "cc_ml"
+module-root = ""
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu" }]
