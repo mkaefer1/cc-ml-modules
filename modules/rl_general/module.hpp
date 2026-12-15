@@ -43,9 +43,11 @@
  * Source of truth: the cc-ml-modules repository (modules/rl_general). Coyote's hls/cc_ext/rl_general is a
  * deployed copy (ccml deploy), do not edit it there.
  *
- * Module interface (used by the generated HLS top, the ns-3 adapter and the testbench): namespace rl_general with
- * struct QpState and step(). The state is an explicit struct passed by reference, never a static variable inside
- * the logic, so the same code runs outside HLS. The HLS top keeps one QpState per QP in a table.
+ * Module interface (used by the generated HLS top, the simulator glue and the testbench): namespace rl_general with
+ * struct QpState (with the member rate) and step(). The state is an explicit struct passed by reference, never a
+ * static variable inside the logic, so the same code runs outside HLS. The HLS top keeps one QpState per QP in a
+ * table. step() takes the model as a parameter: the HLS top and the testbench use the module's network
+ * (NetworkModel), the ns-3 glue may pass a policy that is being trained (include/cc_ml/sim/glue.hpp).
  *
  * Until a policy exists (firmware/), the model returns y = 0, so the module behaves like EXT_IDENTITY (line rate after
  * INIT, never throttles), but every event already goes through the feature set.
@@ -62,10 +64,20 @@ struct QpState {
         :valid(0), rate(0) {}
 };
 
+/** The module's own network (model.hpp) as the model of step() */
+struct NetworkModel {
+    cc_ml::log2_factor_t operator()(const cc_ml::feature_t x[N_FEATURES]) {
+        #pragma HLS INLINE
+        return model(x);
+    }
+};
+
 /**
- * Processes one event of a QP. Returns true and sets rate_mbps when a rate update has to be sent.
+ * Processes one event of a QP with the model m (a callable: feature vector -> y). Returns true and sets rate_mbps
+ * when a rate update has to be sent.
  */
-inline bool step(QpState& s, const ccEvent& ev, ap_uint<32>& rate_mbps) {
+template <class Model>
+inline bool step(QpState& s, const ccEvent& ev, ap_uint<32>& rate_mbps, Model& m) {
     #pragma HLS INLINE
     namespace feat = cc_ml::general_v1;
     if (ev.type == CC_EV_INIT) {
@@ -83,12 +95,19 @@ inline bool step(QpState& s, const ccEvent& ev, ap_uint<32>& rate_mbps) {
     if (feat::update(s.features, ev)) {
         cc_ml::feature_t x[feat::N_FEATURES];
         feat::infer(s.features, ev.ts, cc_ml::rate_mbps(s.rate), x);
-        if (cc_ml::apply_log2_factor(s.rate, model(x), config::ACTION_MIN, config::ACTION_MAX)) {
+        if (cc_ml::apply_log2_factor(s.rate, m(x), config::ACTION_MIN, config::ACTION_MAX)) {
             rate_mbps = cc_ml::rate_mbps(s.rate);
             return true;
         }
     }
     return false;
+}
+
+/** Processes one event of a QP with the module's network: the HLS top and the testbench call this */
+inline bool step(QpState& s, const ccEvent& ev, ap_uint<32>& rate_mbps) {
+    #pragma HLS INLINE
+    NetworkModel m;
+    return step(s, ev, rate_mbps, m);
 }
 
 } // namespace rl_general

@@ -245,7 +245,8 @@ starts with `quant.input_quant()` and ends with `quant.output_quant()`.
 `model.hpp` includes `firmware/ml_general_net.h` if it exists (`__has_include`) and calls the network with the
 feature vector; the types match, so the conversions are exact. Without `firmware/`, the model returns y = 0
 and the module keeps the rate. No code change is needed when a network is (re)converted: the module's build
-files (Coyote), `ccml check-hls` and `ccml sim` (ns-3) pick up `firmware/` automatically.
+files (Coyote) and `ccml check-hls` pick up `firmware/` automatically. ns-3 loads new weights at runtime, but a
+module's first network (a new `firmware/`) needs `ccml sim` and an ns-3 rebuild.
 
 `ccml check-model` compiles `include/cc_ml/tb_model_main.hpp` for the module (feature vectors → `ml_general::model()` → y) and compares with
 PyTorch on the same 20,000 inputs: this covers the module's side of the chain (types, call). The module

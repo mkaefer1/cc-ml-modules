@@ -88,6 +88,7 @@ public:
 	void PktSent(Ptr<RdmaQueuePair> qp, Ptr<Packet> pkt, Time interframeGap);
 	void UpdateNextAvail(Ptr<RdmaQueuePair> qp, Time interframeGap, uint32_t pkt_size);
 	void ChangeRate(Ptr<RdmaQueuePair> qp, DataRate new_rate);
+	void CcMlChangeRate(Ptr<RdmaQueuePair> qp, uint32_t mbps); // CC mode 12 (cc-ml.h)
 	/******************************
 	 * Mellanox's version of DCQCN
 	 *****************************/

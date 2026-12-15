@@ -119,6 +119,7 @@ public:
 	} timing;
 	std::map<uint64_t, uint64_t> seq_time_map;
 	uint64_t flowId;  // Global flow identifier (same for both Tx and Rx sides)
+	uint64_t ccmlKey = 0;  // CC mode 12: key of the QP's module state (cc-ml.h)
 
 	/***********
 	 * methods

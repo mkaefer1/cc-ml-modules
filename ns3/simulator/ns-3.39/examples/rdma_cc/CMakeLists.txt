@@ -109,3 +109,13 @@ build_example(
     ${libapplications}
 )
 set_source_files_properties(cdf.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+build_example(
+  NAME rdma_rl_link
+  SOURCE_FILES
+    rdma_rl_link.cc
+  LIBRARIES_TO_LINK
+    ${libpoint-to-point}
+    ${libtraffic-control}
+    ${libinternet}
+    ${libapplications}
+)

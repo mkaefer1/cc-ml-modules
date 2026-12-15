@@ -16,28 +16,37 @@ ccEvent ─► feature set general_v1 ──────► model.hpp ───�
 | Definition | `module.toml` | ID 18, feature set `general_v1`, action range [-1, 0.25] (as `ml_general`) |
 | Module (state, step) | `module.hpp` | Done: per-QP state, feature set -> model -> rate integrator |
 | Model C++ entry | `model.hpp` | Calls the actor from `firmware/` if it exists (`__has_include`), else y = 0 |
-| Actor | `network.py` | 8 → 64 → 32 → 1, 8-bit weights and activations, no BatchNorm (training form = export form) |
-| Behaviour cloning | `loss.py`, `train.toml` | MSE (or Huber) on `out/datasets/general_v1/dcqcn_base`: the starting policy |
-| Reinforcement learning | — | **TODO:** ns-3 environment (closed loop through `rl_general::step`), reward, PPO |
-| Network | `firmware/` | None yet |
+| Networks | `network.py` | Actor 8 → 32 → 16 → 1 (Brevitas, 8-bit weights and activations, no BatchNorm); float policy and critic of the same shape for RL |
+| Reinforcement learning | `rl.toml` | PPO in ns-3 (`ccml rl`): environment ranges, reward weights, PPO settings, eval cases. Short runs work; long runs and reward tuning to do |
+| Behaviour cloning | `loss.py`, `train.toml` | MSE on `out/datasets/general_v1/dcqcn_base`: optional starting policy (`ccml rl --init bc`) |
+| Network | `firmware/` | Not committed yet: generate it with the pipeline below. A short local run (80 float rounds + 30 quantization-aware rounds, `lat1_bc`) beats `ml_general` on most single-link cases but collapses below 20G (outside training); a network is committed after a cluster run |
 | Tests | `tests/tb_rl_general.cpp` | HLS top (INIT, unknown QPs, updates with a network), configuration |
 
-Until a policy exists, the module behaves like `EXT_IDENTITY` (line rate after INIT, never throttles), with the
-feature set already running.
+Without `firmware/` the module behaves like `EXT_IDENTITY` (line rate after INIT, never throttles), with the
+feature set running.
 
-## Training plan
+## Training
 
-1. **Behaviour cloning** (works): `uv run ccml train rl_general` imitates DCQCN on the shared dataset, like
-   `ml_general` but with the smaller actor. Checked with a short run (2 epochs): `ccml convert`, `ccml check-model`
-   and `ccml check-hls` with the network are bit-exact; that network was not kept.
-2. **Reinforcement learning** (to do): PPO in ns-3, starting from the behaviour-cloning actor.
-   - Environment: the ns-3 `RdmaHw` adapter (see [ns3-integration.md](../../wiki/ns3-integration.md)) with the
-     module's step function. At every inference point the policy acts; the quantized actor in the loop keeps
-     training and hardware identical.
-   - Policy for training: `network.py`'s actor as the mean, plus a learned log standard deviation (exploration);
-     a critic on the same features (training only, never converted).
-   - Reward per interval: throughput minus penalties for queueing delay (RTT above the base RTT) and ECN marks,
-     e.g. `log(rate) − a·max(0, rtt/base_rtt − 1) − b·ecn_share`; weights to be tuned on the `rdma_cc` scenarios.
-   - Only the actor goes through `ccml convert`; the action range clamps it like any module.
+```
+uv run ccml sim                                  # once: compile the modules into ns-3
+uv run ccml rl rl_general                        # PPO -> out/rl_general/rl/main/ (policy.mlp, log.csv, eval.csv)
+uv run ccml rl-eval rl_general                   # policy vs this module's network vs DCQCN
+uv run ccml rl-export rl_general                 # distill the policy into the actor -> out/rl_general/train/model.pt
+uv run ccml rl-qat rl_general                    # PPO fine-tuning of that quantized actor, installs it
+uv run ccml convert rl_general                   # -> firmware/, then check-model, check-hls
+uv run ccml sim && uv run ccml rl-eval rl_general --cc dcqcn,network,policy,qat   # the firmware in closed loop
+```
 
+- **Environment:** ns-3 scenario `rdma_rl_link`, one flow over a bottleneck of 20–100 Gb/s, link delay 0.5–5 µs,
+  random ECN thresholds and start rate, 64-packet window as Coyote, PFC on. 400 decisions (6.6 ms) per episode.
+- **In the loop:** this module's own C++ (features, inference every 16.4 µs, action clamp, rate integrator);
+  only the model is the float policy being trained.
+- **Start:** the behaviour-cloned actor (`ccml train rl_general` first), 3 rounds of critic warm-up.
+- **Reward:** throughput / capacity − 1.0 × (RTT / base RTT − 1) − 0.67 × NAK fraction. Aurora's normalized
+  latency weight (0.18) was too weak: PFC caps the queue, and PPO kept line rate.
+- **Export:** the float policy's mean is distilled into the quantized actor, then PPO fine-tunes that actor with
+  ns-3 running it exactly as the FPGA will (quantization-aware); it goes through `ccml convert` like any network.
+
+All details: [rl-training.md](../../wiki/rl-training.md). How `rl_general` relates to Aurora (features, decision
+interval, reward, network): [rl-aurora-comparison.md](../../wiki/rl-aurora-comparison.md).
 Shared parts, commands and the whole flow: [repository README](../../README.md), [workflow.md](../../wiki/workflow.md).

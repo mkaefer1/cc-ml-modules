@@ -29,7 +29,8 @@ for the design and [ns3-integration.md](ns3-integration.md) for the simulator si
 | 3 Training | Pipeline done (`ccml train`: dataset, splits, sampling, metrics, plots); `ml_general`: Jolanda's network and asymmetric loss |
 | 4 Conversion | Works (`ccml convert` + `ccml check-model`, bit-exact); `model.hpp` calls the network once `firmware/` exists |
 | 5 Module code | Done: shared feature set `general_v1`, rate integrator, generated HLS top; per module `module.hpp`, `model.hpp` |
-| 6 ns-3 closed loop | Build setup exists (`ccml sim`); ns-3 CMake hook and `RdmaHw` adapter **TODO** |
+| 6 ns-3 closed loop | Works: `ccml sim` compiles all modules into ns-3, CC mode 12 (`--ccModule`); `ml_general` vs DCQCN checked on `rdma_rl_link` |
+| 6b Reinforcement learning | `ccml rl` / `rl-eval` / `rl-export` work (PPO in ns-3); long runs and reward tuning to do ([rl-training.md](rl-training.md)) |
 | 7 Synthesis | Possible through Coyote's build (below); not run yet |
 | 8 Deploy + build | `ccml deploy` works (and checks the registration); ID 17 registered in Coyote |
 | 9 Hardware run | `cc_benchmark -c 17` works; no rate trace export yet |
@@ -115,20 +116,27 @@ compiles the module with g++ (no Vitis) and runs the testbench of the shared hea
 ## 6. Test in ns-3 (closed loop)
 
 ```
-uv run ccml sim ml_general
+uv run ccml sim                                  # compile all modules into ns-3 (out/sim/cc_ml.cmake)
+cd ns3/simulator/ns-3.39 && uv run --project ../../.. python ./ns3 build -j 4 rdma_many_to_one rdma_rl_link
+build/examples/rdma_cc/ns3.39-rdma_many_to_one-optimized --outDir=/tmp/m2o_ml --ccModule=ml_general
 ```
 
-exports the module's build setup (`out/ml_general/sim/cc_ml.cmake`). In `ns3/` (TODO): include it in
-`src/point-to-point/CMakeLists.txt` and add a `cc_mode` (e.g. 12) to `RdmaHw` that turns ACKs/NACKs into
-`ccEvent`s, calls the module's step function per QP and applies the rate. Details in
-[ns3-integration.md](ns3-integration.md).
+Every `rdma_cc` scenario takes `--ccModule=<name or ID>`: the hosts then run CC mode 12, which passes ACKs, NACKs
+and CNPs through the module's own C++ (features, network, rate integrator) and applies its rates. Without
+`--ccModule` the scenarios run DCQCN as before. Details: [ns3-integration.md](ns3-integration.md).
 
-Run the same scenarios with mode 12 and with DCQCN (mode 1) and compare throughput, switch queue lengths,
-fairness and flow completion times (`fct-*.txt`, `queue-*.csv`). This, not the test MAE, decides whether a
-model works.
+Run the same scenarios with the module and with DCQCN and compare throughput, switch queue lengths, fairness and
+flow completion times (`fct-*.txt`, `queue-*.csv`). This, not the test MAE, decides whether a model works. For
+single-bottleneck comparisons `ccml rl-eval <module> --cc dcqcn,network,module:<other>` runs the cases of the
+module's `rl.toml` and reports utilization, queueing delay and fairness for every controller.
 
-**DAgger:** log the states the model reaches in closed loop, let DCQCN compute its decision in parallel as a
-shadow, add these rows to the dataset (step 2), retrain (step 3). 2–4 rounds.
+**DAgger:** log the states the model reaches in closed loop (`--ccLog=true` writes them to `decisions.bin`), let
+DCQCN compute its decision in parallel as a shadow, add these rows to the dataset (step 2), retrain (step 3).
+2–4 rounds. (The shadow DCQCN is not implemented.)
+
+**Reinforcement learning** replaces steps 1–3 for modules like `rl_general`: `ccml rl` trains a policy in ns-3
+closed loop, `ccml rl-export` turns it into the module's quantized actor, then steps 4 onwards as usual. See
+[rl-training.md](rl-training.md).
 
 ## 7. Synthesize (II and resources)
 

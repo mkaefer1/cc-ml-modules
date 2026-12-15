@@ -6,7 +6,9 @@
  *   - the DCQCN reaction point parameters, set to those of Coyote's DCQCN module so that ns-3 and the FPGA run
  *     the same expert (Coyote: hw/services/network/hls/ib_transport_protocol/cc/cc_modules/dcqcn.hpp);
  *   - command-line options for everything a parameter sweep varies (link delay, ECN, seed, output folder, ...);
- *   - the output folder and a params.json describing the run.
+ *   - the output folder and a params.json describing the run;
+ *   - congestion control by a cc-ml-modules module instead of DCQCN (--ccModule, CC mode 12, see
+ *     src/point-to-point/model/cc-ml.h), with the options of reinforcement learning (policy, sampling, log).
  *
  * The scenario keeps its own topology and traffic; it defines KMIN_100G, KMAX_100G, PMAX_100G and SIM_STOP_S
  * (its defaults), which the options below can override.
@@ -17,6 +19,7 @@
 #pragma once
 
 #include "ns3/core-module.h"
+#include "ns3/cc-ml.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -55,6 +58,16 @@ std::string OUT_DIR = "";          // output folder; empty: the scenario's defau
 uint32_t RUN = 1;                  // random seed: ns-3 run number (ECN marking and other randomness) and srand()
 bool PCAP = false;                 // packet captures (several 100 MB per run)
 
+// ---------------------------------------------------------------------------------------------------------------
+// cc-ml-modules module (CC mode 12 on the hosts; the switches keep the scenario's mode, i.e. ECN marking)
+// ---------------------------------------------------------------------------------------------------------------
+std::string CC_MODULE = "";        // module name or Coyote ID; empty: the scenario's CC (DCQCN)
+std::string CC_POLICY = "";        // "" / "network": the module's network; else an MLP file of ccml rl
+bool CC_SAMPLE = false;            // sample actions around the policy's mean (training)
+uint64_t CC_SEED = 0;              // seed of the sampling (0: --run)
+bool CC_LOG = false;               // log every decision to <outDir>/decisions.bin (+ .json)
+uint64_t CC_INIT_RATE = 0;         // start rate of a QP in Mb/s (0: line rate, as on the FPGA)
+
 // Defined by the scenario (its defaults)
 extern uint32_t KMIN_100G;         // ECN marking threshold Kmin (KB)
 extern uint32_t KMAX_100G;         // ECN marking threshold Kmax (KB)
@@ -88,10 +101,27 @@ ParseScenarioArgs(int argc, char* argv[])
     cmd.AddValue("rateHAI", "DCQCN R_HAI (= R_AI: no hyper increase, as in Coyote)", RATE_HAI);
     cmd.AddValue("minRate", "Lowest rate, e.g. 10Mb/s", MIN_RATE);
     cmd.AddValue("clampTargetRate", "DCQCN: target rate = current rate on every cut", CLAMP_TARGET_RATE);
+    cmd.AddValue("ccModule", "cc-ml-modules module (name or Coyote ID) instead of DCQCN (CC mode 12)", CC_MODULE);
+    cmd.AddValue("policy", "Module's decisions: network (default) or an MLP file of ccml rl", CC_POLICY);
+    cmd.AddValue("policySample", "Sample actions around the policy's mean (training)", CC_SAMPLE);
+    cmd.AddValue("policySeed", "Seed of the sampling (0: --run)", CC_SEED);
+    cmd.AddValue("ccLog", "Log every decision of the module to <outDir>/decisions.bin", CC_LOG);
+    cmd.AddValue("initRate", "Module: start rate of a QP in Mb/s (0: line rate)", CC_INIT_RATE);
     cmd.Parse(argc, argv);
 
     ns3::RngSeedManager::SetRun(RUN);
     std::srand(RUN);
+    if (!CC_MODULE.empty() && !ns3::CcMl::Available())
+    {
+        NS_FATAL_ERROR("--ccModule: this ns-3 build has no cc-ml-modules modules (run `ccml sim`, rebuild ns-3)");
+    }
+}
+
+/** CC mode of the hosts: 12 (module) with --ccModule, else the scenario's */
+inline uint32_t
+ScenarioCcMode(uint32_t scenarioMode)
+{
+    return CC_MODULE.empty() ? scenarioMode : 12;
 }
 
 /**
@@ -117,6 +147,11 @@ ScenarioBaseDir(const std::string& defaultDir)
       << "  \"kmax_kb\": " << KMAX_100G << ",\n"
       << "  \"pmax\": " << PMAX_100G << ",\n"
       << "  \"sim_stop_s\": " << SIM_STOP_S << ",\n"
+      << "  \"cc_module\": \"" << CC_MODULE << "\",\n"
+      << "  \"policy\": \"" << CC_POLICY << "\",\n"
+      << "  \"policy_sample\": " << (CC_SAMPLE ? "true" : "false") << ",\n"
+      << "  \"policy_seed\": " << (CC_SEED ? CC_SEED : RUN) << ",\n"
+      << "  \"init_rate_mbps\": " << CC_INIT_RATE << ",\n"
       << "  \"dcqcn\": {\n"
       << "    \"ewma_gain\": " << EWMA_GAIN << ",\n"
       << "    \"alpha_resume_us\": " << ALPHA_RESUME << ",\n"
@@ -129,5 +164,17 @@ ScenarioBaseDir(const std::string& defaultDir)
       << "    \"clamp_target_rate\": " << (CLAMP_TARGET_RATE ? "true" : "false") << "\n"
       << "  }\n"
       << "}\n";
+
+    if (!CC_MODULE.empty())
+    {
+        ns3::CcMlConfig c;
+        c.module = CC_MODULE;
+        c.policy = CC_POLICY;
+        c.sample = CC_SAMPLE;
+        c.seed = CC_SEED ? CC_SEED : RUN;
+        c.log = CC_LOG ? dir + "/decisions.bin" : "";
+        c.initRateMbps = CC_INIT_RATE;
+        ns3::CcMl::Configure(c);
+    }
     return dir;
 }

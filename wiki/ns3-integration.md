@@ -17,16 +17,21 @@ ignored or emulated in software (as in Vitis' own C simulation). ns-3 therefore 
 ## Which parts ns-3 uses
 
 ```
-ns-3 RdmaHw (ACK, NACK, QP setup)
-   │  adapter: build ccEvent (units → cycles, CNP flag → ece)
+ns-3 RdmaHw, CC mode 12 (QP setup, ACK/NACK, CNP, QP done)        src/point-to-point/model/rdma-hw.cc
+   │
    ▼
-ml_general::step(state, ev, rate)            modules/ml_general/module.hpp
-   ├─ cc_ml::general_v1::update() / infer()   include/cc_ml/features/general_v1.hpp: per-QP feature state
-   ├─ ml_general::model()                     model.hpp: features → ml_general_net() → action
-   │                                          + firmware/ (hls4ml: ml_general_net.cpp, weights)
-   └─ cc_ml::apply_log2_factor()              include/cc_ml/rate_integrator.hpp
+CcMl runtime: per QP a module Qp, decision log, training policy     src/point-to-point/model/cc-ml.{h,cc}
+   │  cc_ml_sim::Qp::step(Event)                                     include/cc_ml/sim/api.hpp (plain C++)
    ▼
-adapter: rate_mbps → ChangeRate(qp)  ──►  ns-3 paces the QP's packets
+glue: Event → ccEvent (ns → cycles), policy → model                 include/cc_ml/sim/glue.hpp,
+   │                                                                 out/sim/<module>/sim_<module>.cpp (generated)
+   ▼
+ml_general::step(state, ev, rate, model)       modules/ml_general/module.hpp
+   ├─ cc_ml::general_v1::update() / infer()     include/cc_ml/features/general_v1.hpp: per-QP feature state
+   ├─ model(x): the network (model.hpp → firmware/, hls4ml) or a training policy (float MLP, ns-3 side)
+   └─ cc_ml::apply_log2_factor()                include/cc_ml/rate_integrator.hpp
+   ▼
+rate_mbps → RdmaHw::CcMlChangeRate(qp) (at most the NIC rate) ──►  ns-3 paces the QP's packets
 ```
 
 - **Used, the same code as in hardware:** the per-QP state, the feature set, the hls4ml model, the rate
@@ -38,6 +43,10 @@ adapter: rate_mbps → ChangeRate(qp)  ──►  ns-3 paces the QP's packets
 **Never call the HLS top from ns-3.** It keeps the state in a `static` table, and all simulated NICs run in
 one process, so every host would share it. ns-3 keeps one `<module>::QpState` per QP and calls `<module>::step()`.
 Every module has this interface, so one adapter serves all modules.
+
+`<module>::step()` takes the model as a template parameter: the HLS top and the testbench use the module's network
+(`NetworkModel`), the ns-3 glue can pass a training policy instead. Everything else (features, inference points,
+action clamp, rate integrator) is the module's own code in both cases.
 
 ### What ns-3 does not reproduce
 
@@ -53,80 +62,92 @@ ns-3 tests *what* the module decides; synthesis and hardware runs test *whether*
 ## Build: `ccml sim`
 
 ```
-uv run ccml sim ml_general
+uv run ccml sim                 # all modules; or: ccml sim ml_general rl_general
 ```
 
-writes `out/ml_general/sim/`:
+writes `out/sim/` and is picked up by ns-3 automatically:
 
 | File | Content |
 |---|---|
-| `include/rocev2_config.hpp` | generated from Coyote's template with the default build values (`--set KEY=VALUE` to override, `--no-ack-ecn`) |
-| `include/ap_axi_sdata.h` | stub, Coyote's `axi_utils.hpp` includes it and hls4ml does not ship it |
-| `include/module_config.hpp` | generated from `module.toml` (module ID, action range), included by `module.hpp` |
-| `cc_ml.cmake` | `CC_ML_INCLUDE_DIRS` (module, `include/`), `CC_ML_SYSTEM_INCLUDE_DIRS`, `CC_ML_SOURCES` (hls4ml firmware), `CC_ML_DEFINITIONS` (`WEIGHTS_DIR`), `CC_ML_COMPILE_OPTIONS` (`-Wno-unknown-pragmas`) |
-| `flags.txt` | the same as g++ flags |
+| `<module>/rocev2_config.hpp` | generated from Coyote's template with the default build values (`--set KEY=VALUE` to override, `--no-ack-ecn`) |
+| `<module>/ap_axi_sdata.h` | stub, Coyote's `axi_utils.hpp` includes it and hls4ml does not ship it |
+| `<module>/module_config.hpp` | generated from `module.toml` (module ID, action range), included by `module.hpp` |
+| `<module>/sim_<module>.cpp` | the module behind the simulator interface (`glue.hpp`): traits, `ModuleInfo`, `ccml_sim_module_<module>()` |
+| `<module>/flags.txt` | the glue's g++ flags, for a manual check |
+| `sim_registry.cpp` | `cc_ml_sim::all_modules()`: the compiled modules |
+| `cc_ml.cmake` | `CC_ML_SOURCES` (registry, glue and firmware per module) with **per-source** options, `CC_ML_INCLUDE_DIRS` |
 
-In ns-3's `src/point-to-point/CMakeLists.txt`, after `build_lib()`, configured with `-DCC_ML_SIM_CMAKE=<out>/cc_ml.cmake`:
+ns-3's `src/point-to-point/CMakeLists.txt` includes `<cc-ml-modules>/out/sim/cc_ml.cmake` if it exists (or
+`-DCC_ML_SIM_CMAKE=<file>` at configure), adds the sources to the point-to-point library and defines
+`CC_ML_ENABLED` for `cc-ml.cc`. Without the file, ns-3 builds as before and mode 12 fails with a message.
 
-```cmake
-include(${CC_ML_SIM_CMAKE})
-target_include_directories(${libpoint-to-point} PRIVATE ${CC_ML_INCLUDE_DIRS})
-target_include_directories(${libpoint-to-point} SYSTEM PRIVATE ${CC_ML_SYSTEM_INCLUDE_DIRS})
-target_compile_definitions(${libpoint-to-point} PRIVATE ${CC_ML_DEFINITIONS})
-target_sources(${libpoint-to-point} PRIVATE ${CC_ML_SOURCES})
-target_compile_options(${libpoint-to-point} PRIVATE ${CC_ML_COMPILE_OPTIONS})
-```
+Why per-source options: every module has a `module.hpp` and a `module_config.hpp`, so each module's glue is
+compiled with its own include path. And each module's glue and firmware get `-Dnnet=nnet_<module>`: two hls4ml
+networks otherwise share `nnet::` template instantiations, and since `WEIGHTS_DIR` is baked into
+`nnet_helpers.h`'s templates, one network would load the other's weights (one definition rule).
 
 Notes:
 
 - **Warnings:** ns-3 builds with warnings as errors. Generated, vendor and Coyote headers (and the hls4ml
   firmware, which has unused labels and sign comparisons) are therefore system includes, and the firmware
   `.cpp` files get `-w`. The module's own headers and `include/cc_ml/` are normal includes: their warnings count.
-  `#pragma HLS` lines are unknown to g++, hence `-Wno-unknown-pragmas`. Tested with `-Wall -Wextra -Werror`.
-- **Weights:** outside synthesis, hls4ml's network (`ml_general_net()`) loads its weights at runtime from
-  `WEIGHTS_DIR/<name>.txt` (default `"weights"`, relative to the working directory). `CC_ML_DEFINITIONS`
-  sets the absolute path.
+  `#pragma HLS` lines are unknown to g++, hence `-Wno-unknown-pragmas`. The glue is tested with
+  `-Wall -Wextra -Werror`.
+- **Weights:** outside synthesis, hls4ml's network loads its weights at runtime from `WEIGHTS_DIR`, set to the
+  module's `firmware/weights` (absolute). New weights of an existing network need no rebuild; a module's first
+  network (new `firmware/`) needs `ccml sim` and a rebuild.
 - **Absolute paths:** into this repository, its `.venv` (hls4ml's `ap_types`) and the Coyote checkout. Rerun
-  `ccml sim` after moving them, recreating the venv, or adding or regenerating `firmware/`.
+  `ccml sim` after moving them, recreating the venv, or adding a module.
+- **Rebuild:** `ccml sweep`, `ccml rl` and `ccml rl-eval` build the scenarios they run (`./ns3 build`); CMake
+  notices a changed `cc_ml.cmake`. A first `cc_ml.cmake` or a new scenario needs `./ns3 configure` (the RL commands
+  run it when the build fails). The full rebuild takes long on a small machine: `./ns3 build -j 4 <scenario>`.
 - **Same versions:** ns-3, `ccml check-hls` and the Coyote build should use the same checkouts of both
   repositories, and the same build values (`--set`), or simulation and hardware run different code.
 
-## Adapter in `RdmaHw` (ns-3 side)
+## CC mode 12 in `RdmaHw` (ns-3 side)
 
-A new `cc_mode`, e.g. 12 "Coyote external module", next to mode 11 (libtorch):
+The hosts' `RdmaHw` runs CC mode 12 when a scenario gets `--ccModule=<name or ID>` (the switches keep the
+scenario's mode, i.e. ECN marking). The hooks (`rdma-hw.cc`, marked `m_cc_mode == 12`):
 
-```cpp
-#include "module.hpp"          // modules/ml_general/module.hpp (include dirs from ccml sim)
-
-// in RdmaQueuePair (one per QP, i.e. per NIC and flow):
-ml_general::QpState cc_state;
-
-// QP setup:
-ccEvent init(CC_EV_INIT, qpn16);
-ApplyCc(qp, init);
-
-// ReceiveAck (ACK and NACK):
-ccEvent ev(isNack ? CC_EV_NAK : CC_EV_ACK, qpn16);
-ev.ts        = uint32_t(now_ns / CLOCK_PERIOD_NS);           // cycles, wraps like in hardware
-ev.psn       = seq / payload_size;
-ev.n_acked   = 1;
-ev.ece       = cnp;                                           // CNP flag in the ACK = ECN echo
-ev.rtt_valid = seq_was_in_seq_time_map;
-ev.rtt       = uint32_t(curr_rtt_ns / CLOCK_PERIOD_NS);
-ApplyCc(qp, ev);
-
-void RdmaHw::ApplyCc(Ptr<RdmaQueuePair> qp, const ccEvent& ev) {
-    ap_uint<32> rate_mbps;
-    if (ml_general::step(qp->cc_state, ev, rate_mbps))
-        ChangeRate(qp, DataRate(uint64_t(rate_mbps) * 1000000));
-}
-```
-
-| `ccEvent` | from ns-3 | Note |
+| ns-3 | `cc_ml_sim::Event` → `ccEvent` | Note |
 |---|---|---|
-| `qpn` | own per-NIC counter | must be < `MAX_QPS`; identifies the QP only, the state lives in the QP |
-| `ts`, `rtt` | ns ÷ `CLOCK_PERIOD_NS` (4) | same unit as hardware, so features compute the same |
-| `ece` | CNP flag in the ACK header | matches `EN_ACK_ECN` in Coyote |
-| `rtt_valid` | sequence number found in `seq_time_map` | also filters ns-3's garbage RTTs |
-| `CC_EV_TIMEOUT` | — | the ns-3 RDMA model has no retransmission timeout |
-| `CC_EV_CNP` | separate CNP packets, if the scenario sends them | optional |
+| `AddQueuePair` | `EV_INIT` | the module's start rate (line rate), or `--initRate` (training) |
+| `ReceiveAck` (ACK) | `EV_ACK`: `psn = seq / mtu`, `n_acked` from the `snd_una` advance, `ece` = CNP flag of the ACK, `rtt` | `rtt_valid` only if the sequence number is in `seq_time_map` (ns-3's other RTTs are garbage) |
+| `ReceiveAck` (NACK) | `EV_NAK` | |
+| `ReceiveCnp` | `EV_CNP` | separate CNP packets, if a scenario sends them |
+| `QpComplete` | — | logs the flow's last interval, drops the state |
+| — | `EV_TIMEOUT` | the ns-3 RDMA model has no retransmission timeout |
+
+Times become FPGA cycles (`ns / CLOCK_PERIOD_NS`, 32-bit wrap) in `glue.hpp`, exactly as the dataset replay
+(`replay_main.hpp`) does, so features compute the same in replay, ns-3 and hardware. The QP's key is
+`(node id << 32) | qp id`; the module sees the low 16 bits as `qpn` (only for its own bookkeeping).
+
+### Scenario options (all `rdma_cc` scenarios, `rdma-scenario-common.h`)
+
+| Option | Meaning |
+|---|---|
+| `--ccModule=ml_general` | the module (name or Coyote ID) decides the rate instead of DCQCN |
+| `--policy=FILE` | a policy written by `ccml rl` (float MLP, file version 1) or `ccml rl-qat` (the quantized actor with its fixed-point formats, version 2) decides instead of the module's network (`network`: default). Format: `cc_ml/rl/policy.py` |
+| `--policySample=true` | sample y ~ Normal(mean, exp(log_std)) (exploration during training) |
+| `--policySeed=N` | seed of the sampling (default `--run`) |
+| `--ccLog=true` | log every decision to `<outDir>/decisions.bin` (+ `.json`), see below |
+| `--initRate=MBPS` | start rate of every QP instead of line rate |
+
+The same values go into `params.json`.
+
+### Decision log (`decisions.bin`)
+
+One binary record per decision of a QP, plus a last record when the flow finishes (kind 2) or the simulation ends
+(kind 3). `decisions.bin.json` describes it (module, feature names, record size). A record: key, flow,
+time, the length of the interval it closes, kind, the rate before the decision, the policy's mean and the action
+as sampled (before the module's clamp), the statistics of the closed interval (acked bytes, ACKs, ECN echoes,
+NAKs, CNPs, RTT samples: count, sum, min, max), then the feature vector as float. The reward of a decision is
+therefore in the QP's **next** record. Reader: `cc_ml/rl/transitions.py`.
+
+## The RL scenario `rdma_rl_link`
+
+N senders (default 1) behind one switch, one receiver behind a bottleneck link (`--bottleneck`). Every sender
+writes one long flow; the window is 64 packets per QP as in Coyote (`--window`). PFC on. Writes `link.json`
+(bottleneck, base RTT, BDP, window) and `samples.csv` (per sender every `--sampleNs`: acked bytes, rate, RTT,
+bottleneck queue, bottleneck rate), from which `ccml rl-eval` computes its metrics for any CC. `--capacity`
+changes the bottleneck rate during the run. See [rl-training.md](rl-training.md).

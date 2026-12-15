@@ -8,7 +8,11 @@
     ccml convert <module>                              hls4ml -> modules/<module>/firmware/
     ccml check-model <module>                          module C++ model vs PyTorch, bit for bit
     ccml check-hls <module>                            g++ build + testbenches of the shared headers and the module
-    ccml sim <module>                                  ns-3 build setup -> out/<module>/sim/
+    ccml rl <module>                                   reinforcement learning (PPO) in ns-3 -> out/<module>/rl/<run>/
+    ccml rl-eval <module>                              policy vs network vs DCQCN on rl.toml's cases
+    ccml rl-export <module>                            trained policy -> the module's quantized actor
+    ccml rl-qat <module>                               PPO fine-tuning of that quantized actor (then convert)
+    ccml sim [module ...]                              ns-3 build setup of the modules (default all) -> out/sim/
     ccml deploy <module>                               copy into Coyote (hls/cc_ext/<module>/), check registration
 
 Commands that build against Coyote take --coyote <checkout>, or the environment variable CCML_COYOTE.
@@ -59,6 +63,59 @@ def _parser() -> argparse.ArgumentParser:
     _module_arg(p)
     p.add_argument("--config", type=Path, help="training configuration (default: modules/<module>/train.toml)")
 
+    p = sub.add_parser("rl", help="reinforcement learning (PPO) of the module's policy in ns-3")
+    _module_arg(p)
+    p.add_argument("--config", type=Path, help="configuration (default: modules/<module>/rl.toml)")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="override a value of rl.toml, e.g. ppo.lr=3e-4 or env.senders=4 (TOML syntax)")
+    p.add_argument("--run", help="run name: out/<module>/rl/<run>/ (default: main, toy with --toy)")
+    p.add_argument("--rounds", type=int, help="number of rounds (default: ppo.rounds)")
+    p.add_argument("--init", choices=["scratch", "bc"], help="starting policy (default: init of rl.toml)")
+    p.add_argument("--resume", action="store_true", help="continue the run from its checkpoint")
+    p.add_argument("--force", action="store_true", help="delete an existing run and start over")
+    p.add_argument("--jobs", type=int, help="parallel simulations (default: run.jobs, 0 = CPU cores)")
+    p.add_argument("--toy", action="store_true", help="a small Python link model instead of ns-3 (tests the loop)")
+    p.add_argument("--keep-rollouts", action="store_true", help="keep the simulations' outputs")
+    p.add_argument("--no-build", action="store_true", help="skip building ns-3")
+
+    p = sub.add_parser("rl-eval", help="evaluate a policy, the module's network and DCQCN in ns-3")
+    _module_arg(p)
+    p.add_argument("--config", type=Path, help="configuration with [[eval.cases]] (default: modules/<module>/rl.toml)")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a value of rl.toml")
+    p.add_argument("--cc", default="dcqcn,network,policy",
+                   help="controllers: dcqcn, network, policy, qat, module:<name> (default: dcqcn,network,policy)")
+    p.add_argument("--policy", type=Path, help="policy file (default: out/<module>/rl/<run>/policy.mlp)")
+    p.add_argument("--run", help="run whose policy to evaluate (default: main)")
+    p.add_argument("--case", default="", help="only cases whose name contains this text")
+    p.add_argument("--name", help="output folder out/<module>/rl_eval/<name>/ (default: latest)")
+    p.add_argument("--warmup-us", type=float, default=500.0, help="metrics start after this time (default 500)")
+    p.add_argument("--jobs", type=int, default=0, help="parallel simulations (default: CPU cores)")
+    p.add_argument("--keep-runs", action="store_true", help="keep the simulations' outputs")
+    p.add_argument("--no-build", action="store_true", help="skip building ns-3")
+
+    p = sub.add_parser("rl-export", help="distill the trained policy into the module's quantized actor")
+    _module_arg(p)
+    p.add_argument("--run", help="run (default: main)")
+    p.add_argument("--policy", type=Path, help="policy file (default: the run's policy.mlp)")
+    p.add_argument("--epochs", type=int, default=60)
+    p.add_argument("--lr", type=float, default=3e-3)
+
+    p = sub.add_parser("rl-qat", help="quantization-aware PPO fine-tuning of the exported actor")
+    _module_arg(p)
+    p.add_argument("--run", help="float run to continue: out/<module>/rl/<run>/ (default: main) -> <run>/qat/")
+    p.add_argument("--config", type=Path, help="rl.toml whose [qat] section to use (default: the module's)")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="override a value, e.g. qat.lr=3e-5 or qat.rounds=50 (TOML syntax)")
+    p.add_argument("--rounds", type=int, help="number of rounds (default: qat.rounds)")
+    p.add_argument("--actor", type=Path, help="actor weights to start from (default: out/<module>/train/model.pt, "
+                   "which must be ccml rl-export's export of the run)")
+    p.add_argument("--resume", action="store_true", help="continue the fine-tuning from its checkpoint")
+    p.add_argument("--force", action="store_true", help="delete an existing fine-tuning and start over")
+    p.add_argument("--jobs", type=int, help="parallel simulations (default: run.jobs, 0 = CPU cores)")
+    p.add_argument("--keep-rollouts", action="store_true", help="keep the simulations' outputs")
+    p.add_argument("--no-build", action="store_true", help="skip building ns-3")
+    p.add_argument("--no-install", action="store_true", help="keep the actor in the run folder only")
+
     p = sub.add_parser("plots", help="redraw the plots of the last training run")
     _module_arg(p)
 
@@ -75,10 +132,10 @@ def _parser() -> argparse.ArgumentParser:
     _module_arg(p)
     _coyote_arg(p)
 
-    p = sub.add_parser("sim", help="export the module's build setup for ns-3")
-    _module_arg(p)
+    p = sub.add_parser("sim", help="build setup for compiling modules into ns-3")
+    p.add_argument("modules", nargs="*", help="modules to compile in (default: all)")
     _coyote_arg(p)
-    p.add_argument("--out", type=Path, help="output folder (default: out/<module>/sim)")
+    p.add_argument("--out", type=Path, help="output folder (default: out/sim)")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="override a Coyote build value in rocev2_config.hpp, e.g. ROCE_STACK_MAX_QPS=1000")
     p.add_argument("--no-ack-ecn", action="store_true", help="build as without EN_ACK_ECN")
@@ -109,6 +166,12 @@ def main() -> None:
         from cc_ml.datagen import sweep
         sweep.run(args)
         return
+    if cmd == "sim":
+        from cc_ml.coyote import sim
+        from cc_ml.module import all_names, load
+        sim.run([load(n) for n in (args.modules or all_names())], args.coyote, args.out, args.set,
+                not args.no_ack_ecn)
+        return
 
     from cc_ml.module import load
     module = load(args.module)
@@ -118,6 +181,18 @@ def main() -> None:
     elif cmd == "train":
         from cc_ml.train import supervised
         supervised.run(module, args.config)
+    elif cmd == "rl":
+        from cc_ml.rl import train as rl_train
+        rl_train.run(module, args)
+    elif cmd == "rl-eval":
+        from cc_ml.rl import evaluate as rl_evaluate
+        rl_evaluate.run(module, args)
+    elif cmd == "rl-qat":
+        from cc_ml.rl import train as rl_train
+        rl_train.run_qat(module, args)
+    elif cmd == "rl-export":
+        from cc_ml.rl import export as rl_export
+        rl_export.run(module, args)
     elif cmd == "plots":
         from cc_ml.train import plots
         plots.run(module)
@@ -130,9 +205,6 @@ def main() -> None:
     elif cmd == "check-hls":
         from cc_ml.coyote import check_hls
         sys.exit(check_hls.run(module, args.coyote))
-    elif cmd == "sim":
-        from cc_ml.coyote import sim
-        sim.run(module, args.coyote, args.out, args.set, not args.no_ack_ecn)
     elif cmd == "deploy":
         from cc_ml.coyote import deploy
         deploy.run(module, args.coyote)

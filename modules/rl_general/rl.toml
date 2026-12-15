@@ -1,0 +1,112 @@
+# Reinforcement learning of rl_general (read by `ccml rl rl_general`, `ccml rl-eval`, `ccml rl-export`).
+# PPO in ns-3 (scenario rdma_rl_link), oriented at Aurora (wiki/rl-aurora-comparison.md). See wiki/rl-training.md.
+
+seed = 0
+init = "bc"                   # "scratch" or "bc": start from the behaviour-cloned actor (ccml train rl_general)
+
+[policy]
+log_std_init = -1.5           # exploration: sigma = exp(-1.5) = 0.22 in y = log2(rate factor)
+log_std_min = -4.0
+critic_context = true         # the critic also sees the episode's bottleneck rate and base RTT (never the actor)
+
+[env]
+# Per episode one value is drawn uniformly from each range (Aurora: link 100-500 pkt/s, latency 50-500 ms, ...)
+decisions = 400               # inference points per flow: 400 x 16.4 us = 6.6 ms simulated
+bottleneck_gbps = [20.0, 100.0]
+link_delay_us = [0.5, 5.0]    # per link; base RTT ~ 4 x delay + serialization (2.5 .. 21 us)
+kmin_kb = [20.0, 100.0]       # ECN thresholds of the switch
+kmax_factor = [2.0, 5.0]      # kmax = kmin x factor
+pmax = [0.1, 0.5]
+init_rate_frac = [0.3, 1.5]   # start rate / bottleneck (at most line rate)
+window_pkts = 64              # packets in flight per QP, as Coyote (RDMA_N_WR_OUTSTANDING)
+senders = 1                   # > 1: multi-agent (every QP is an agent, shared policy), see wiki/rl-training.md
+start_gap_us = [0.0, 0.0]     # sender i starts at i x gap
+
+[reward]
+# r = throughput/capacity - latency x (RTT/base RTT - 1) - loss x NAK fraction - ecn x ECN fraction
+#     - fairness x |throughput/capacity - 1/active flows|
+# Aurora's weights normalized give latency 0.18 (10 x throughput, 1000 x latency, 2000 x loss). With PFC capping the
+# queue that was too weak: PPO then kept line rate (wiki/rl-training.md, first results). 1.0 learns to hold the
+# rate at capacity. ECN not rewarded.
+throughput = 1.0
+latency = 1.0
+loss = 0.67
+ecn = 0.0
+fairness = 0.0
+latency_cap = 20.0            # RTT/base RTT - 1 is clipped to this
+
+[ppo]
+rounds = 500
+steps_per_round = 8192        # decisions per round (~21 episodes of one flow)
+gamma = 0.99
+lam = 0.95
+clip = 0.2
+entropy = 0.01
+value_coef = 0.5
+epochs = 4
+minibatch = 2048
+lr = 1e-3
+critic_lr = 1e-3
+max_grad_norm = 0.5
+target_kl = 0.05              # stop a round's epochs early when the policy moved further
+critic_warmup_rounds = 3      # rounds that only train the critic (with init = "bc": keep the start policy)
+
+[run]
+jobs = 0                      # parallel simulations, 0: CPU cores
+checkpoint_every = 10
+eval_every = 25               # deterministic evaluation of the [eval] cases (0: off)
+obs_buffer = 200000           # feature vectors kept for ccml rl-export (the newest)
+
+[qat]
+# Quantization-aware fine-tuning (ccml rl-qat): PPO continues a float run with the exported quantized actor as the
+# policy's mean. Small steps: the actor already acts like the float policy, the fine-tuning repairs what
+# quantization changed. Other PPO values (gamma, clip, minibatch, ...) and env/reward come from the float run.
+rounds = 30
+lr = 1e-4
+target_kl = 0.02
+critic_warmup_rounds = 0       # the float run's critic is reused
+log_std = "run"               # "run": the float run's last sigma, or a number
+checkpoint_every = 5
+eval_every = 10
+
+# Evaluation cases (ccml rl-eval, and during training). Single-flow cases inside and outside the training
+# ranges, a link whose capacity changes, and several flows on one bottleneck.
+[[eval.cases]]
+name = "40G_2us"
+bottleneck = "40Gbps"
+link_delay = "2us"
+
+[[eval.cases]]
+name = "100G_1us"
+bottleneck = "100Gbps"
+link_delay = "1us"
+
+[[eval.cases]]
+name = "25G_4us_start_low"
+bottleneck = "25Gbps"
+link_delay = "4us"
+init_rate_frac = 0.3
+
+[[eval.cases]]
+name = "10G_2us_outside"       # bottleneck below the training range
+bottleneck = "10Gbps"
+link_delay = "2us"
+
+[[eval.cases]]
+name = "50G_10us_outside"      # RTT above the training range
+bottleneck = "50Gbps"
+link_delay = "10us"
+
+[[eval.cases]]
+name = "capacity_100_25_100"   # capacity drops to 25G at 2 ms and returns at 4 ms
+bottleneck = "100Gbps"
+link_delay = "2us"
+capacity = "2000:25Gbps,4000:100Gbps"
+
+[[eval.cases]]
+name = "incast_4x"             # four flows on one bottleneck, staggered starts
+bottleneck = "100Gbps"
+link_delay = "2us"
+senders = 4
+start_gap_us = 500
+sim_stop_ms = 8.0

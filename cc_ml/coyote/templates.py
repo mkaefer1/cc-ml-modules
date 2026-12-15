@@ -14,6 +14,7 @@ def values(module: Module) -> dict[str, str]:
         "id": str(module.id),
         "description": module.description,
         "top": module.top_name,
+        "features": module.features,
         "action_min": repr(module.action_min),
         "action_max": repr(module.action_max),
     }

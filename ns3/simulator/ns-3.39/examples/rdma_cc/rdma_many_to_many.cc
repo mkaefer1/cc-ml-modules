@@ -524,7 +524,7 @@ int main(int argc, char *argv[])
         rdmaHw->SetAttribute("L2BackToZero",         BooleanValue(false));
         rdmaHw->SetAttribute("L2ChunkSize",          UintegerValue(4000));
         rdmaHw->SetAttribute("L2AckInterval",        UintegerValue(1));
-        rdmaHw->SetAttribute("CcMode",               UintegerValue(CC_MODE));
+        rdmaHw->SetAttribute("CcMode",               UintegerValue(ScenarioCcMode(CC_MODE)));
         rdmaHw->SetAttribute("RateDecreaseInterval", DoubleValue(RATE_DEC_INTV));
         rdmaHw->SetAttribute("MinRate",              DataRateValue(DataRate(MIN_RATE)));
         rdmaHw->SetAttribute("Mtu",                  UintegerValue(PACKET_PAYLOAD));

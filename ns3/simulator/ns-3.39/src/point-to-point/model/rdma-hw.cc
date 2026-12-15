@@ -9,6 +9,7 @@
 #include "ns3/data-rate.h"
 #include "ns3/pointer.h"
 #include "rdma-hw.h"
+#include "cc-ml.h"
 #include "ppp-header.h"
 #include "qbb-header.h"
 #include "cn-header.h"
@@ -280,6 +281,15 @@ void RdmaHw::AddQueuePair(uint64_t size, uint16_t pg, Ipv4Address sip, Ipv4Addre
 		qp->tmly.m_curRate = m_bps;
 	} else if (m_cc_mode == 10) {
 		qp->hpccPint.m_curRate = m_bps;
+	} else if (m_cc_mode == 12) {
+		// cc-ml-modules module (cc-ml.h): INIT, the module returns the start rate
+		qp->ccmlKey = ((uint64_t)m_node->GetId() << 32) | (qp->id & 0xffffffffu);
+		uint32_t mbps = 0;
+		if (CcMl::QpInit(qp->ccmlKey, qp->flowId, (uint32_t)qp->id, Simulator::Now().GetNanoSeconds(), mbps)) {
+			DataRate r(uint64_t(mbps) * 1000000);
+			if (r < m_bps)
+				qp->m_rate = r;
+		}
 	}
 
 	// Notify Nic
@@ -421,6 +431,12 @@ int RdmaHw::ReceiveCnp(Ptr<Packet> p, CustomHeader &ch) {
 	uint32_t nic_idx = GetNicIdxOfQp(qp);
 	Ptr<QbbNetDevice> dev = m_nic[nic_idx].dev;
 
+	if (m_cc_mode == 12) {
+		uint32_t mbps = 0;
+		if (CcMl::Cnp(qp->ccmlKey, Simulator::Now().GetNanoSeconds(), mbps))
+			CcMlChangeRate(qp, mbps);
+	}
+
 	if (qp->m_rate == 0)			//lazy initialization
 	{
 		qp->m_rate = dev->GetDataRate();
@@ -459,6 +475,7 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch) {
 	if (m_ack_interval == 0)
 		std::cout << "ERROR: shouldn't receive ack\n";
 	else {
+		uint64_t una_before = qp->snd_una;
 		if (!m_backto0) {
 			qp->Acknowledge(seq);
 		} else {
@@ -474,8 +491,26 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch) {
 		/*std::cout << "sim time: " << Simulator::Now().GetTimeStep() << std::endl;
 		std::cout << "ack time: " << ch.ack.ih.ts << std::endl;
 		std::cout << "diff: " << Simulator::Now().GetNanoSeconds() - qp->seq_time_map[seq] << std::endl;*/
-		qp->timing.curr_Rtt = Simulator::Now().GetNanoSeconds() - qp->seq_time_map[seq];
-		qp->seq_time_map.erase(seq);
+		// RTT of the acknowledged packet; if its send time was not recorded, curr_Rtt is the absolute time (as before)
+		auto sent = qp->seq_time_map.find(seq);
+		bool rtt_valid = sent != qp->seq_time_map.end();
+		qp->timing.curr_Rtt = Simulator::Now().GetNanoSeconds() - (rtt_valid ? sent->second : 0);
+		if (rtt_valid)
+			qp->seq_time_map.erase(sent);
+		if (m_cc_mode == 12) {
+			CcMlAck a;
+			a.now_ns = Simulator::Now().GetNanoSeconds();
+			a.nak = ch.l3Prot == 0xFD;
+			a.psn = seq / m_mtu;
+			a.acked_bytes = qp->snd_una > una_before ? qp->snd_una - una_before : 0;
+			a.n_acked = (a.acked_bytes + m_mtu - 1) / m_mtu;
+			a.ece = cnp != 0;
+			a.rtt_valid = rtt_valid;
+			a.rtt_ns = qp->timing.curr_Rtt;
+			uint32_t mbps = 0;
+			if (CcMl::Ack(qp->ccmlKey, a, mbps))
+				CcMlChangeRate(qp, mbps);
+		}
 		if (qp->IsFinished()) {
 			QpComplete(qp);
 		}
@@ -580,6 +615,8 @@ void RdmaHw::QpComplete(Ptr<RdmaQueuePair> qp) {
 		Simulator::Cancel(qp->mlx.m_eventUpdateAlpha);
 		Simulator::Cancel(qp->mlx.m_eventDecreaseRate);
 		Simulator::Cancel(qp->mlx.m_rpTimer);
+	} else if (m_cc_mode == 12) {
+		CcMl::QpDone(qp->ccmlKey, Simulator::Now().GetNanoSeconds());
 	}
 
 	// This callback will log info
@@ -714,6 +751,15 @@ void RdmaHw::ChangeRate(Ptr<RdmaQueuePair> qp, DataRate new_rate) {
 #endif
 	// change to new rate
 	qp->m_rate = new_rate;
+}
+
+/** CC mode 12: applies a module's rate (Mb/s), at most the QP's NIC rate */
+void RdmaHw::CcMlChangeRate(Ptr<RdmaQueuePair> qp, uint32_t mbps) {
+	DataRate r(uint64_t(mbps) * 1000000);
+	if (r > qp->m_max_rate)
+		r = qp->m_max_rate;
+	if (r != qp->m_rate)
+		ChangeRate(qp, r);
 }
 
 #define PRINT_LOG 0
