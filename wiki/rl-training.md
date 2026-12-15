@@ -25,10 +25,18 @@ Three stages, only the last two quantization-aware: **PPO** trains a float polic
 **rl-export** distills its mean into the module's Brevitas actor; **rl-qat** continues PPO with that actor as the
 mean, so the rollouts run exactly the network that becomes firmware and PPO repairs what quantization changed.
 
-- **Environment:** the ns-3 scenario `rdma_rl_link`: one long RDMA WRITE flow (or several) over a bottleneck.
-  Per episode the training draws the bottleneck rate, the link delay, the ECN thresholds and the start rate from
-  the ranges of `rl.toml [env]`. An episode is about 400 decisions (6.6 ms simulated, well under a second of
-  CPU at 100G).
+- **Environment:** a mixture of two kinds of episodes (`env.scenario_share`, 0.6 for `rl_general`):
+  - **randomized single links** (`rdma_rl_link`): one long RDMA WRITE flow (or several) over a bottleneck whose
+    rate (5–100G), link delay, ECN thresholds and start rate are drawn from the ranges of `rl.toml [env]`; 30 %
+    of them change the bottleneck rate once or twice during the episode. About 400 decisions (6.6 ms simulated,
+    well under a second of CPU);
+  - **the `rdma_cc` scenarios of the behaviour-cloning dataset** (`[scenarios]`): incast, many-to-many,
+    all-to-all, rings, elephants and mice, synchronized bursts, load phases, senders leaving; with a link delay of
+    0.5–5 µs and ECN settings from the ranges. 9–80 QPs over 50–350 ms, 0.5k–90k decisions in 0.1–3.5 s of CPU;
+    a random 2048 of them (segments of 256) enter the round, so a round holds many scenarios.
+
+  The test split of behaviour cloning is held out: `rdma_ml`, `rdma_ml2` and the 10 µs link delay are never
+  trained on, and `ccml rl-eval` reports them (`[[eval.scenarios]]`).
 - **Agent:** the module's own C++ runs in the loop: feature set, inference points (every 16.4 µs), the action
   clamp and the rate integrator. Only the model is replaced: ns-3 evaluates the float policy from `policy.mlp`
   and samples y ~ Normal(mean, σ). In the float stage the network is a float MLP; in the fine-tuning stage it is
@@ -36,7 +44,10 @@ mean, so the rollouts run exactly the network that becomes firmware and PPO repa
 - **Action:** y = log2(rate factor), the module's action (Aurora: a multiplicative rate change too).
 - **Observation:** the module's feature vector (8 features of `general_v1`). No history stack, no delivery
   rate (option A of [rl-aurora-comparison.md](rl-aurora-comparison.md)).
-- **Reward:** per decision interval, from the statistics of the interval that follows the decision.
+- **Reward:** per decision interval, from the statistics of the interval that follows the decision: log2 of
+  the throughput minus latency, loss and ECN penalties (`utility`), which needs no knowledge of the bottleneck.
+- **Start:** the behaviour-cloned actor (`ccml train rl_general`: the same 8 → 32 → 16 → 1 network imitating
+  DCQCN on the whole dataset sweep), then critic warm-up rounds.
 
 ## Commands
 
@@ -48,7 +59,9 @@ uv run ccml rl rl_general --run lat03 --set reward.latency=0.3     # a variant a
 uv run ccml rl rl_general --init bc              # start from the behaviour-cloned actor (ccml train rl_general)
 uv run ccml rl rl_general --toy --rounds 30      # test the loop on a Python link model, no ns-3 (seconds)
 
-uv run ccml rl-eval rl_general                   # policy vs network vs DCQCN on the [[eval.cases]]
+uv run ccml train rl_general                     # behaviour cloning: the starting actor (full dataset; cluster)
+uv run ccml rl-eval rl_general                   # policy vs network vs DCQCN on [[eval.cases]] and [[eval.scenarios]]
+uv run ccml rl-eval rl_general --only scenarios  # only the rdma_cc scenarios (held out)
 uv run ccml rl-eval rl_general --cc dcqcn,module:ml_general,policy --name compare
 
 uv run ccml rl-export rl_general                 # distill -> out/rl_general/train/model.pt
@@ -69,14 +82,20 @@ folders for inspection), `--no-build`. `ccml rl-qat` takes `--run` (the float ru
 |---|---|---|
 | top | `seed`, `init` (`scratch` / `bc`) | 0, bc |
 | `[policy]` | `log_std_init`, `log_std_min`, `critic_context` | −1.5 (σ = 0.22), −4, true |
-| `[env]` | `decisions`, `bottleneck_gbps`, `link_delay_us`, `kmin_kb`, `kmax_factor`, `pmax`, `init_rate_frac`, `window_pkts`, `senders`, `start_gap_us` | 400, [20, 100], [0.5, 5], [20, 100], [2, 5], [0.1, 0.5], [0.3, 1.5], 64, 1, [0, 0] |
-| `[reward]` | `throughput`, `latency`, `loss`, `ecn`, `fairness`, `latency_cap` | 1, 1.0, 0.67, 0, 0, 20 |
-| `[ppo]` | `rounds`, `steps_per_round`, `gamma`, `lam`, `clip`, `entropy`, `value_coef`, `epochs`, `minibatch`, `lr`, `critic_lr`, `max_grad_norm`, `target_kl`, `critic_warmup_rounds` | 500, 8192, 0.99, 0.95, 0.2, 0.01, 0.5, 4, 2048, 1e-3, 1e-3, 0.5, 0.05, 3 |
+| `[env]` | `scenario_share`, `max_steps_per_episode`, `segment` | 0.6, 2048, 256 |
+| `[env]`, single links | `decisions`, `bottleneck_gbps`, `link_delay_us`, `init_rate_frac`, `window_pkts`, `senders`, `start_gap_us`, `capacity_change_prob`, `capacity_changes` | 400, [5, 100], [0.5, 5], [0.3, 1.5], 64, 1, [0, 0], 0.3, [1, 2] |
+| `[env]`, both | `kmin_kb`, `kmax_factor`, `pmax` | [20, 100], [2, 5], [0.1, 0.5] |
+| `[scenarios]` | `train`, `held_out`, `link_delays_us` (one drawn per episode), `held_out_link_delays_us`, `init_rate_frac` (of line rate) | 9 scenarios, `rdma_ml` + `rdma_ml2`, [0.5, 1, 2, 5], [10], [0.3, 1] |
+| `[reward]` | `kind` (`utility` / `capacity`), `throughput`, `latency`, `loss`, `ecn`, `fairness` (capacity only), `latency_cap`, `floor` (utility) | utility, 1, 1.0, 0.67, 0, 0, 20, 2^-10 |
+| `[ppo]` | `rounds`, `steps_per_round`, `gamma`, `lam`, `clip`, `entropy`, `value_coef`, `epochs`, `minibatch`, `lr`, `critic_lr`, `max_grad_norm`, `target_kl`, `critic_warmup_rounds` | 500, 16384, 0.99, 0.95, 0.2, 0.01, 0.5, 4, 2048, 1e-3, 1e-3, 0.5, 0.05, 3 |
 | `[run]` | `jobs`, `checkpoint_every`, `eval_every`, `obs_buffer` | 0 (all cores), 10, 25, 200000 |
 | `[qat]` | `rounds`, `lr`, `target_kl`, `critic_warmup_rounds`, `log_std` (`run` or a number), `checkpoint_every`, `eval_every` | 30, 1e-4, 0.02, 0, run, 5, 10 |
-| `[[eval.cases]]` | `name`, `bottleneck`, `link_delay`, optional `init_rate_frac`, `kmin_kb`, `kmax_kb`, `pmax`, `senders`, `start_gap_us`, `capacity`, `sim_stop_ms` | 7 cases, below |
+| `[[eval.cases]]` | `name`, `bottleneck`, `link_delay`, optional `init_rate_frac`, `kmin_kb`, `kmax_kb`, `pmax`, `senders`, `start_gap_us`, `capacity`, `sim_stop_ms` | 8 cases, below |
+| `[[eval.scenarios]]` | `name`, `scenario`, `link_delay_us`, optional `kmin_kb`, `kmax_kb`, `pmax`, `seed`, `sim_stop_ms` | 5 cases, below |
 
-A range `[lo, hi]` is drawn uniformly per episode; a single number is fixed. The network sizes are in the module's
+A range `[lo, hi]` is drawn uniformly per episode; a single number is fixed. `ccml rl` refuses combinations that
+cannot work: `reward.kind = capacity` with scenarios or capacity changes, a scenario or link delay that is both
+trained on and held out. The network sizes are in the module's
 `network.py` (`build_policy`, `build_critic`; `rl_general`: 8 → 32 → 16 → 1, ReLU).
 
 ## The pieces (`cc_ml/rl/`)
@@ -85,13 +104,13 @@ A range `[lo, hi]` is drawn uniformly per episode; a single number is fixed. The
 |---|---|
 | `policy.py` | `GaussianPolicy` (float MLP mean, learned `log_std`), `QuantPolicy` (the Brevitas actor as mean), `Critic`; the file ns-3 reads: `write_mlp` (version 1, float) / `write_qmlp` (version 2, with fixed-point formats), `read_mlp`, `mlp_file_forward` (reference of ns-3's forward pass); `copy_actor_into` (warm start from the Brevitas actor) |
 | `config.py` | `rl.toml` with defaults; `--set` overrides |
-| `env.py` | `EpisodeSpec` (sampled or from an eval case), `Controller` (DCQCN, a module's network, a policy file), `run_episode` (one ns-3 process), `build` |
+| `env.py` | `EpisodeSpec` (a single link, sampled or from an eval case), `ScenarioSpec` (an `rdma_cc` scenario), `sample_spec` (the mixture), `Controller` (DCQCN, a module's network, a policy file), `run_episode` (one ns-3 process), `build` (every scenario the configuration uses) |
 | `transitions.py` | reads `decisions.bin` into per-QP trajectories |
 | `reward.py` | reward terms of an interval |
-| `rollout.py` | a round: episodes in parallel (threads around processes), rewards, summary |
+| `rollout.py` | a round: episodes in parallel (threads around processes), rewards, segments of scenario episodes, summary |
 | `ppo.py` | GAE and the clipped-surrogate update |
 | `train.py` | `ccml rl` and `ccml rl-qat`: the shared loop, `log.csv`, TensorBoard (if installed), checkpoints, resume, periodic eval; `install_actor` |
-| `evaluate.py` | `ccml rl-eval`: metrics from `samples.csv`, plots |
+| `evaluate.py` | `ccml rl-eval`: single-link metrics from `samples.csv` and plots; scenario metrics from FCT and queue logs |
 | `export.py` | `ccml rl-export`: distillation into the quantized actor |
 | `toy.py` | a fluid model of a bottleneck, to test the loop without ns-3 |
 
@@ -104,23 +123,54 @@ and PPO then bootstraps from the value of the last state ("truncated"). A finish
 ("terminal", no bootstrap). With several senders every QP is its own trajectory: multi-agent training with one
 shared policy (parameter sharing), each agent rewarded for its own flow.
 
+A scenario episode is far larger than a round should take from one simulation. Rewards are computed on the whole
+trajectories (the latency term needs each QP's RTT history), then the trajectories are cut into segments of
+`env.segment` decisions and random segments up to `env.max_steps_per_episode` are kept. A segment that does not
+end its trajectory is truncated: PPO bootstraps from the value of the following state, so nothing is biased, only
+fewer of a scenario's decisions are used. Simulations are cheap (seconds), the update is what costs.
+
 ### Reward
+
+Two kinds (`reward.kind`). `utility`, the default of `rl_general`:
+
+```
+r = throughput · log2(max(thr, floor)) − latency · lat − loss · nak − ecn · ecn_frac
+
+thr       acked bytes / interval / line rate (100G)
+lat       mean RTT of the interval / base RTT − 1, clipped to latency_cap (no RTT sample: the previous one);
+          base RTT: the link's (rdma_rl_link), else the QP's smallest RTT sample of the episode
+nak       NAKs / (ACKs + NAKs)
+ecn_frac  ECN echoes / ACKs
+```
+
+`capacity`, the earlier single-link reward (the `lat1_bc` run used it):
 
 ```
 r = throughput · thr − latency · lat − loss · nak − ecn · ecn_frac − fairness · |thr − 1/n|
 
 thr       acked bytes / interval / capacity, capacity = min(bottleneck, window / base RTT)
-lat       mean RTT of the interval / base RTT − 1, clipped to latency_cap (no RTT sample: the previous one)
-nak       NAKs / (ACKs + NAKs)
-ecn_frac  ECN echoes / ACKs
 n         flows sending at the decision (from the start gap)
 ```
 
+**Why the utility for the scenarios.** `capacity` divides by the bottleneck rate, known exactly on one link. In
+an incast, all-to-all or with flows coming and going, a flow's ideal share changes all the time and depends on the
+topology. The logarithm needs no capacity: a relative change of the rate is worth the same on every link (+10 %
+throughput = +0.14, at 5G as at 100G), and flows that each maximize log throughput share a bottleneck
+proportionally fair (the utility of PCC Vivace, and the sense of Copa's and Remy's objectives). Using the QP's
+smallest RTT as its base is what Copa and Vivace do. Above the bottleneck rate the throughput no longer grows but
+the queue does, so the optimum is still "hold the rate at capacity". The values are negative (log2 of a share
+of 100G, e.g. −3.2 for a ninth); only differences matter, the critic learns the level.
+
+**Caveat (not tested yet):** every agent is rewarded for its own flow. A flow that takes more than its share
+gains log throughput and pays the latency it causes, but not the throughput it takes from the others; selfish
+agents can settle on more queue than a cooperative optimum. If the scenario evaluation shows that, add a shared
+term (e.g. the mean reward of the episode's flows).
+
 Aurora's reward is 10 · throughput − 1000 · latency − 2000 · loss (packets/s, s, fraction). Normalizing
 throughput by the capacity and latency by the base RTT, and dividing by the throughput weight, gives about
-1 / 0.18 / 0.67 (see [rl-aurora-comparison.md](rl-aurora-comparison.md)); `rl_general` uses latency 1.0 (below). The capacity uses the window
-limit: with Coyote's 64-packet window a flow cannot fill a link whose BDP is larger, and the policy should not be
-punished for that.
+1 / 0.18 / 0.67 (see [rl-aurora-comparison.md](rl-aurora-comparison.md)); `rl_general` uses latency 1.0 (below).
+The capacity uses the window limit: with Coyote's 64-packet window a flow cannot fill a link whose BDP is larger,
+and the policy should not be punished for that.
 
 **PFC caps the queue.** The fabric is lossless: a flow above the bottleneck rate fills the queue until PFC pauses
 the sender (about 80 KB in `rdma_rl_link`), it never loses packets. So "always line rate" costs only latency, and
@@ -130,7 +180,8 @@ runs (`--run lat05 --set reward.latency=0.5`) with `ccml rl-eval`.
 
 ### PPO
 
-Per round: write `policy.mlp`, run `ceil(steps_per_round / decisions)` episodes, then
+Per round: write `policy.mlp`, run enough episodes for `steps_per_round` decisions (a single link gives about
+`decisions`, a scenario `max_steps_per_episode`; 12 per round for `rl_general`), then
 
 1. **Advantages (GAE):** the critic's values V(s) of every state, δ = r + γ V(s') − V(s), advantages as the
    λ-weighted sum of δ per trajectory (γ 0.99: a horizon of about 100 decisions = 1.6 ms), returns = A + V.
@@ -142,7 +193,8 @@ Per round: write `policy.mlp`, run `ceil(steps_per_round / decisions)` episodes,
 3. `log_std` is learned (state-independent) and kept ≥ `log_std_min`.
 
 The critic is asymmetric when `critic_context` is on: besides the features it gets the episode's bottleneck rate
-(/ 100G) and base RTT (/ 20 µs), which the policy never sees. That only reduces the variance of the advantages;
+(/ 100G; 0 in a scenario, where none is known, which also tells the critic the episode kind) and base RTT
+(/ 20 µs; in a scenario the median of its QPs' smallest RTTs), which the policy never sees. That only reduces the variance of the advantages;
 the actor stays what the FPGA runs.
 
 `critic_warmup_rounds` trains only the critic for the first rounds: useful with `--init bc`, where a random critic
@@ -154,7 +206,7 @@ would otherwise push a good starting policy around with noise.
 |---|---|
 | `config.json` | the merged configuration (a resumed run keeps it) |
 | `log.csv` | per round: episodes, steps, failures, mean reward, episode return, reward terms (thr, lat, ecn, nak), action mean and spread, policy and value loss, entropy, approximate KL, clip fraction, explained variance, σ, times |
-| `eval.csv` | every `eval_every` rounds: the deterministic policy on the eval cases |
+| `eval.csv`, `eval_scenarios.csv` | every `eval_every` rounds: the deterministic policy on `[[eval.cases]]` and on `[[eval.scenarios]]` |
 | `policy.mlp`, `policy_<round>.mlp` | the latest policy, and one per checkpoint |
 | `checkpoint.pt` | policy, critic, optimizers, random states, round: `--resume` |
 | `obs_buffer.npy` | the newest states seen in rollouts (`rl-export` distills on them) |
@@ -178,11 +230,25 @@ seed. Metrics from the scenario's `samples.csv` after a warm-up (`--warmup-us`, 
 | `rtt_us` | mean of the senders' RTT samples |
 | `jain` | Jain's index of the senders' throughputs |
 
-Default cases of `rl_general`: inside the training ranges (40G/2 µs, 100G/1 µs, 25G/4 µs starting low), outside
-them (10G, 10 µs link delay), a capacity drop 100 → 25 → 100 Gb/s, and four staggered flows on 100G. Output:
-`out/<module>/rl_eval/<name>/results.csv` and `plots/<case>.png` (sum of sending rates and queue over time). For
-the `rdma_cc` scenarios of the dataset (all-to-all, incast, …) run them directly with `--ccModule` and compare
-their FCT and queue logs; see [ns3-integration.md](ns3-integration.md).
+Default cases of `rl_general`: inside the training ranges (40G/2 µs, 100G/1 µs, 25G/4 µs starting low, 10G),
+outside them (3G, 10 µs link delay), a capacity drop 100 → 25 → 100 Gb/s, and four staggered flows on 100G.
+Output: `out/<module>/rl_eval/<name>/results.csv` and `plots/<case>.png` (sum of sending rates and queue over
+time).
+
+**Scenarios (`[[eval.scenarios]]`).** The same controllers on `rdma_cc` scenarios, with the scenario's own logs
+(`--logs` on; the training runs them with `--logs=false`, without the ~300 MB of queue, packet and DCQCN CSVs):
+
+| Metric | What |
+|---|---|
+| `fct_slowdown_p50`, `_p99`, `_mean` | flow completion time / the flow's ideal FCT alone on the network |
+| `goodput_gbps` | bytes of the finished flows / first start to last completion |
+| `queue_mean_kb`, `queue_p99_kb`, `queue_max_kb` | the largest switch queue at each sample (every 0.5 µs) |
+| `flows`, `unfinished_vs_best` | finished flows (the logs list no others), and how many fewer than the controller that finished most |
+
+Slowdowns and goodput cover the finished flows only: compare them only between controllers with the same
+`unfinished_vs_best` (0). Default scenarios of `rl_general`: the held-out `rdma_ml` and `rdma_ml2` (2 µs),
+incast and load phases at the held-out 10 µs, and incast at 2 µs (trained on, as a reference). Output:
+`scenarios.csv`; `--only scenarios` / `--only cases` runs one part.
 
 ## From the float policy to the FPGA
 
@@ -228,13 +294,18 @@ recovers slowly (see the eval plots), so the cloned policy starts conservative.
 
 ## Multi-flow training
 
-`--set env.senders=4 --set "env.start_gap_us=[0.0, 500.0]"`: every QP is an agent with the shared policy, each
-rewarded for its own throughput and the shared latency. `reward.fairness` adds a penalty for deviating from
-the fair share 1/n (n from the start gap). Steps per round count every agent's decisions, so a round has fewer
-episodes. Aurora trained single-flow only and checked fairness afterwards; do the same first (`incast_4x` eval
-case), and only add multi-flow training if fairness is poor.
+The scenarios are multi-flow training: every QP is an agent with the shared policy, rewarded for its own flow.
+The single links can have several senders too (`--set env.senders=4 --set "env.start_gap_us=[0.0, 500.0]"`;
+with `reward.kind = capacity`, `reward.fairness` adds a penalty for deviating from the fair share 1/n).
+Training on the scenarios is a departure from Aurora, which trained single-flow only and checked fairness
+afterwards: Coyote's deployment (incast tests on the HACC switch, several QPs) is multi-flow, and the supervised
+models were trained on the same scenarios. `--set env.scenario_share=0` trains on single links only, as before.
 
 ## First results (local, short runs)
+
+These runs predate the scenario mixture: single links only (20–100G, no capacity changes), `reward.kind =
+capacity`, 8192 steps per round; their `config.json` records that. The case "10G, 2 µs (outside)" is now
+`10G_2us` (inside the widened range).
 
 | Run | Setup | Outcome |
 |---|---|---|
@@ -256,7 +327,7 @@ case), and only add multi-flow training if fairness is poor.
 - The firmware matches the float policy within about 1 %: distillation (mean error 0.003 in log2) and
   quantization lose little.
 - **10G collapses** (rate driven to the floor): 10G is below the training range (20–100G), where a decision
-  interval carries few ACKs. Widen `env.bottleneck_gbps` (e.g. [5, 100]) before trusting the policy there.
+  interval carries few ACKs. `env.bottleneck_gbps` is now [5, 100]; a new run has to show it is fixed.
 - Fairness in the incast case is good without multi-flow training, as in Aurora.
 - These are short laptop runs (80 rounds, 0.65M decisions); the cluster run (500 rounds or more, several seeds)
   and a scratch start at latency 1.0 are still to do.
@@ -290,7 +361,8 @@ under an hour; on 80 cores with `--jobs 80` the update, not ns-3, becomes the li
 | ns-3 mode 12, decision log, `rdma_rl_link`, `ccml sim` for all modules | Works; `ml_general` closed loop vs DCQCN checked |
 | Policy in ns-3 vs PyTorch | Same means (max difference 2e-9) |
 | PPO loop | Works on the toy model and in ns-3 (short runs) |
-| Long training | Short local runs only (above); cluster runs, seeds and the training range to do |
+| Long training | Short local runs only (above); cluster runs, seeds to do |
+| Scenario mixture, utility reward, held-out evaluation | Implemented and tested end to end (10 rounds from scratch: rollouts, update, evaluation of cases and held-out scenarios); not trained yet. Next: a full behaviour-cloning run, then `ccml rl` with `--init bc` on the cluster |
 | Distillation → firmware → closed loop | Works: `lat1_bc` exported, converted (bit-exact), firmware in closed loop ≈ float policy |
 | Quantization-aware fine-tuning (`rl-qat`) | Works: ns-3 runs the quantized actor exactly (= Brevitas = firmware); 30-round test on `lat1_bc` |
-| Multi-flow training | Supported (`env.senders`), not tried |
+| Multi-flow training | Through the scenarios (default) and `env.senders`; not trained yet |

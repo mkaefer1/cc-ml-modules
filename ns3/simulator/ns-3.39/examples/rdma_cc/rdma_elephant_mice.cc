@@ -245,6 +245,7 @@ void SetRoutingEntries()
 // ---------------------------------------------------------------------------
 void LogDcqcnState()
 {
+    if (!LOGS) return;
     // Every active QP of every host, read from its RdmaHw (no reconstruction of QP keys from ports, which
     // vary per flow, wave or burst in this scenario). flow_num matches the packet log.
     for (uint32_t node = 0; node < n.GetN(); node++) {
@@ -273,7 +274,7 @@ void LogDcqcnState()
 // Add packet event callback function
 void LogPacketEvent(Ptr<RdmaQueuePair> qp, CustomHeader &ch, const std::string& event_type)
 {
-    if (!packet_log) return;
+    if (!packet_log || !LOGS) return;
     
     uint32_t sender_id = ip_to_node_id(qp->sip);
     uint32_t receiver_id = ip_to_node_id(qp->dip);
@@ -308,7 +309,7 @@ void LogPacketEvent(Ptr<RdmaQueuePair> qp, CustomHeader &ch, const std::string& 
 
 void LogPacketEventRec(Ptr<RdmaRxQueuePair> qp, CustomHeader &ch, const std::string& event_type)
 {
-    if (!packet_log) return;
+    if (!packet_log || !LOGS) return;
     
     uint32_t sender_id = (qp->sip >> 8) & 0xffffu;
     uint32_t receiver_id = (qp->dip >> 8) & 0xffffu;
@@ -332,6 +333,7 @@ void LogPacketEventRec(Ptr<RdmaRxQueuePair> qp, CustomHeader &ch, const std::str
     fflush(packet_log);
 }
 void monitor_buffer(NodeContainer *n) {
+    if (!LOGS) return;
     uint64_t now = Simulator::Now().GetNanoSeconds();
 
     for (uint32_t i = 0; i < n->GetN(); i++) {

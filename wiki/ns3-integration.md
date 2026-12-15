@@ -128,6 +128,7 @@ Times become FPGA cycles (`ns / CLOCK_PERIOD_NS`, 32-bit wrap) in `glue.hpp`, ex
 |---|---|
 | `--ccModule=ml_general` | the module (name or Coyote ID) decides the rate instead of DCQCN |
 | `--policy=FILE` | a policy written by `ccml rl` (float MLP, file version 1) or `ccml rl-qat` (the quantized actor with its fixed-point formats, version 2) decides instead of the module's network (`network`: default). Format: `cc_ml/rl/policy.py` |
+| `--logs=false` | skip the queue, per-packet and DCQCN-state CSVs of the `rdma_cc` scenarios (~300 MB per run; FCT and params are still written). `ccml rl` trains with it, `ccml rl-eval` keeps the logs |
 | `--policySample=true` | sample y ~ Normal(mean, exp(log_std)) (exploration during training) |
 | `--policySeed=N` | seed of the sampling (default `--run`) |
 | `--ccLog=true` | log every decision to `<outDir>/decisions.bin` (+ `.json`), see below |

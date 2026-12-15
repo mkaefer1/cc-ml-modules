@@ -29,20 +29,25 @@ feature set running.
 
 ```
 uv run ccml sim                                  # once: compile the modules into ns-3
+uv run ccml train rl_general                     # behaviour cloning of DCQCN on the dataset: the starting actor
 uv run ccml rl rl_general                        # PPO -> out/rl_general/rl/main/ (policy.mlp, log.csv, eval.csv)
-uv run ccml rl-eval rl_general                   # policy vs this module's network vs DCQCN
+uv run ccml rl-eval rl_general                   # policy vs this module's network vs DCQCN, incl. held-out scenarios
 uv run ccml rl-export rl_general                 # distill the policy into the actor -> out/rl_general/train/model.pt
 uv run ccml rl-qat rl_general                    # PPO fine-tuning of that quantized actor, installs it
 uv run ccml convert rl_general                   # -> firmware/, then check-model, check-hls
 uv run ccml sim && uv run ccml rl-eval rl_general --cc dcqcn,network,policy,qat   # the firmware in closed loop
 ```
 
-- **Environment:** ns-3 scenario `rdma_rl_link`, one flow over a bottleneck of 20–100 Gb/s, link delay 0.5–5 µs,
-  random ECN thresholds and start rate, 64-packet window as Coyote, PFC on. 400 decisions (6.6 ms) per episode.
+- **Environment:** a mixture. 60 % of the episodes are the `rdma_cc` scenarios of the behaviour-cloning dataset
+  (incast, many-to-many, all-to-all, rings, elephants and mice, bursts, load phases, senders leaving) with link
+  delays of 0.5–5 µs; 40 % are `rdma_rl_link`, one flow over a bottleneck of 5–100 Gb/s with link delay 0.5–5 µs,
+  30 % of them with capacity changes. Random ECN thresholds and start rates, 64-packet window as Coyote, PFC on.
+  Held out as in behaviour cloning: `rdma_ml`, `rdma_ml2` and the 10 µs link delay.
 - **In the loop:** this module's own C++ (features, inference every 16.4 µs, action clamp, rate integrator);
   only the model is the float policy being trained.
 - **Start:** the behaviour-cloned actor (`ccml train rl_general` first), 3 rounds of critic warm-up.
-- **Reward:** throughput / capacity − 1.0 × (RTT / base RTT − 1) − 0.67 × NAK fraction. Aurora's normalized
+- **Reward:** log2(throughput / 100G) − 1.0 × (RTT / base RTT − 1) − 0.67 × NAK fraction, per QP. No bottleneck
+  rate needed (the scenarios have none that is known), proportionally fair among flows. Aurora's normalized
   latency weight (0.18) was too weak: PFC caps the queue, and PPO kept line rate.
 - **Export:** the float policy's mean is distilled into the quantized actor, then PPO fine-tunes that actor with
   ns-3 running it exactly as the FPGA will (quantization-aware); it goes through `ccml convert` like any network.

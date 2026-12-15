@@ -88,6 +88,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--run", help="run whose policy to evaluate (default: main)")
     p.add_argument("--case", default="", help="only cases whose name contains this text")
     p.add_argument("--name", help="output folder out/<module>/rl_eval/<name>/ (default: latest)")
+    p.add_argument("--only", choices=["cases", "scenarios"], help="only the [[eval.cases]] or the [[eval.scenarios]]")
     p.add_argument("--warmup-us", type=float, default=500.0, help="metrics start after this time (default 500)")
     p.add_argument("--jobs", type=int, default=0, help="parallel simulations (default: CPU cores)")
     p.add_argument("--keep-runs", action="store_true", help="keep the simulations' outputs")

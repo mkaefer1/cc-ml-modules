@@ -88,9 +88,18 @@ def init_policy(module: Module, cfg: dict[str, Any], net: Any) -> GaussianPolicy
 
 
 def evaluate(module: Module, cfg: dict[str, Any], policy_file: Path, folder: Path, jobs: int) -> list[dict]:
-    from cc_ml.rl.evaluate import run_cases
+    from cc_ml.rl.evaluate import run_cases, run_scenarios
     ctrl = rl_env.Controller("policy", module.name, policy_file, sample=False)
-    return run_cases(module, cfg, [ctrl], folder, jobs, keep=False)
+    return (run_cases(module, cfg, [ctrl], folder / "cases", jobs, keep=False)
+            + run_scenarios(cfg, [ctrl], folder / "scenarios", jobs, keep=False))
+
+
+def _eval_line(r: dict[str, Any]) -> str:
+    if r.get("status") != "ok":
+        return f"{r['case']} {r.get('status')}"
+    if "fct_slowdown_p99" in r:
+        return f"{r['case']} slowdown p50 {r['fct_slowdown_p50']:.2f} p99 {r['fct_slowdown_p99']:.2f}"
+    return f"{r['case']} util {r['utilization']:.2f} q {r['queue_delay_us']:.1f}us"
 
 
 def _prepare_folder(folder: Path, resume: bool, force: bool) -> bool:
@@ -127,10 +136,11 @@ def _loop(module: Module, cfg: dict[str, Any], folder: Path, policy: Any, critic
     pcfg, ecfg = cfg["ppo"], cfg["env"]
     use_ctx = bool(cfg["policy"]["critic_context"])
     toy = bool(getattr(args, "toy", False))
+    scen = None if toy else cfg["scenarios"]          # the toy model has one link only
     jobs = args.jobs or int(cfg["run"]["jobs"])
     if not toy and not args.no_build:
-        rl_env.build()
-    n_eps = rl_env.episodes_per_round(int(pcfg["steps_per_round"]), int(ecfg["decisions"]), int(ecfg["senders"]))
+        rl_env.build(scenarios=rl_env.scenarios_of(cfg))
+    n_eps = rl_env.episodes_per_round(int(pcfg["steps_per_round"]), ecfg, scen)
     log = CsvLog(folder / "log.csv")
     tb = _tensorboard(folder / "tb")
     policy_file = folder / "policy.mlp"
@@ -142,7 +152,7 @@ def _loop(module: Module, cfg: dict[str, Any], folder: Path, policy: Any, critic
         t0 = time.time()
         log_std = float(policy.log_std.item())
         write_policy(policy, policy_file)
-        specs = [rl_env.sample_spec(module, ecfg, rng) for _ in range(n_eps)]
+        specs = [rl_env.sample_spec(module, ecfg, rng, scen) for _ in range(n_eps)]
         if toy:
             from cc_ml.rl import toy as toy_env
             rnd = toy_env.run_round(policy, specs, int(ecfg["decisions"]), module.action_min, module.action_max,
@@ -150,7 +160,7 @@ def _loop(module: Module, cfg: dict[str, Any], folder: Path, policy: Any, critic
         else:
             ctrl = rl_env.Controller("train", module.name, policy_file, sample=True)
             rnd = rollout.run_round(folder / "rollouts" / f"round_{rnd_i:05d}", specs, ctrl, cfg["reward"], jobs,
-                                    keep=args.keep_rollouts)
+                                    keep=args.keep_rollouts, env=ecfg)
             rollout.write_failures(folder / "failures.jsonl", rnd)
         t_roll = time.time() - t0
         if not rnd.episodes:
@@ -170,7 +180,8 @@ def _loop(module: Module, cfg: dict[str, Any], folder: Path, policy: Any, critic
         print(f"round {rnd_i:4d}  reward {row['reward']:+.4f}  thr {row['throughput']:.3f}  lat {row['latency']:.3f}"
               f"  ecn {row['ecn']:.3f}  y {row['action_mean']:+.3f}±{row['action_std']:.3f}  sigma "
               f"{np.exp(stats['log_std']):.3f}  kl {stats['approx_kl']:.4f}  ev {stats['explained_variance']:+.2f}"
-              f"  {row['steps']} steps {row['failed']} failed  {row['t_total_s']:.1f}s", flush=True)
+              f"  {row['steps']} steps ({row['scenario_episodes']}/{row['episodes']} scen.) {row['failed']} failed"
+              f"  {row['t_total_s']:.1f}s", flush=True)
 
         last = rnd_i == int(pcfg["rounds"]) - 1
         if last or (rnd_i + 1) % int(cfg["run"]["checkpoint_every"]) == 0:
@@ -182,14 +193,14 @@ def _loop(module: Module, cfg: dict[str, Any], folder: Path, policy: Any, critic
                         "round": rnd_i}, ckpt_path)
             on_checkpoint(rnd_i)
         ev_every = int(cfg["run"]["eval_every"])
-        if not toy and cfg["eval"]["cases"] and ev_every and ((rnd_i + 1) % ev_every == 0 or last):
+        has_eval = bool(cfg["eval"]["cases"] or cfg["eval"]["scenarios"])
+        if not toy and has_eval and ev_every and ((rnd_i + 1) % ev_every == 0 or last):
             write_policy(policy, policy_file)
             res = evaluate(module, cfg, policy_file, folder / "eval_tmp", jobs)
-            elog = CsvLog(folder / "eval.csv")
+            elog, slog = CsvLog(folder / "eval.csv"), CsvLog(folder / "eval_scenarios.csv")
             for r in res:
-                elog.write({"round": rnd_i, **r})
-            print("  eval: " + "  ".join(f"{r['case']} util {r['utilization']:.2f} q {r['queue_delay_us']:.1f}us"
-                                         for r in res), flush=True)
+                (slog if r.get("kind") == "scenario" else elog).write({"round": rnd_i, **r})
+            print("  eval: " + "  ".join(_eval_line(r) for r in res), flush=True)
     write_policy(policy, policy_file)
     rollouts = folder / "rollouts"
     if rollouts.is_dir() and not any(rollouts.iterdir()):
@@ -207,9 +218,10 @@ def run(module: Module, args: Any) -> None:
     folder = module.out / "rl" / (args.run or ("toy" if args.toy else "main"))
     resuming = _prepare_folder(folder, args.resume, args.force)
     if resuming:
-        cfg = json.loads((folder / "config.json").read_text())
+        cfg = rl_config.complete(json.loads((folder / "config.json").read_text()))
         if args.rounds:
             cfg["ppo"]["rounds"] = args.rounds
+    rl_config.check(cfg)
     (folder / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     net = module.load_py("network")
@@ -264,9 +276,9 @@ def run_qat(module: Module, args: Any) -> None:
     folder = src / "qat"
     resuming = _prepare_folder(folder, args.resume, args.force)
     if resuming:
-        cfg = json.loads((folder / "config.json").read_text())
+        cfg = rl_config.complete(json.loads((folder / "config.json").read_text()))
     else:
-        cfg = json.loads((src / "config.json").read_text())
+        cfg = rl_config.complete(json.loads((src / "config.json").read_text()))
         cfg["qat"] = rl_config.load(module, args.config)["qat"]
         cfg = rl_config.override(cfg, args.set)
         q = cfg["qat"]
@@ -276,6 +288,7 @@ def run_qat(module: Module, args: Any) -> None:
         cfg["run"]["checkpoint_every"] = int(q["checkpoint_every"])
     if args.rounds:
         cfg["ppo"]["rounds"] = args.rounds
+    rl_config.check(cfg)
     (folder / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     net = module.load_py("network")

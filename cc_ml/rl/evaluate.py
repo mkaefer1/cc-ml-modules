@@ -1,4 +1,5 @@
-"""ccml rl-eval <module>: controllers on the evaluation cases of rl.toml [[eval.cases]], deterministic.
+"""ccml rl-eval <module>: controllers on the evaluation cases of rl.toml [[eval.cases]] (rdma_rl_link) and
+[[eval.scenarios]] (rdma_cc scenarios, by default the held-out ones), deterministic.
 
 Controllers (--cc, comma-separated):
     dcqcn              ns-3's DCQCN with Coyote's parameters (the expert)
@@ -14,7 +15,15 @@ the first --warmup-us:
     rtt_us             mean of the senders' last RTT samples
     jain               Jain's fairness index of the senders' throughputs (several senders)
 
-    out/<module>/rl_eval/<name>/results.csv, plots/<case>.png (sending rate and queue over time)
+For [[eval.scenarios]] the metrics come from the scenario's FCT and queue logs (every flow, every switch port):
+    fct_slowdown_*     flow completion time / the flow's ideal FCT alone on the network: p50, p99, mean
+    goodput_gbps       bytes of the finished flows / time from the first start to the last completion
+    queue_*_kb         largest switch queue at each sample (every 0.5 us): mean, p99, max
+    flows              finished flows (the logs know no others); unfinished_vs_best: fewer than the controller
+                       that finished the most. Slowdowns and goodput cover finished flows only, so compare them
+                       only between controllers that finished the same flows
+
+    out/<module>/rl_eval/<name>/results.csv, scenarios.csv, plots/<case>.png (sending rate and queue over time)
 """
 import csv
 import os
@@ -141,6 +150,62 @@ def run_cases(module: Module, cfg: dict[str, Any], ctrls: list[rl_env.Controller
     return results
 
 
+def scenario_metrics(folder: Path) -> dict[str, float]:
+    import pandas as pd
+    fct_files = sorted(folder.glob("fct*.txt"))
+    if not fct_files:
+        return {"flows": 0}
+    f = np.loadtxt(fct_files[0], usecols=(4, 5, 6, 7), ndmin=2)     # size, start ns, fct ns, ideal fct ns
+    res: dict[str, float] = {"flows": int(len(f))}
+    if len(f):
+        slow = f[:, 2] / np.maximum(f[:, 3], 1)
+        span = (f[:, 1] + f[:, 2]).max() - f[:, 1].min()
+        res.update({"fct_slowdown_p50": float(np.percentile(slow, 50)),
+                    "fct_slowdown_p99": float(np.percentile(slow, 99)), "fct_slowdown_mean": float(slow.mean()),
+                    "goodput_gbps": float(f[:, 0].sum() * 8 / max(span, 1))})
+    q_files = sorted(folder.glob("queue*.csv"))
+    if q_files:
+        q = pd.read_csv(q_files[0], usecols=["time_ns", "queue_occupancy"], engine="c")
+        qmax = q.groupby("time_ns")["queue_occupancy"].max().to_numpy(dtype=np.float64) / 1e3
+        if len(qmax):
+            res.update({"queue_mean_kb": float(qmax.mean()), "queue_p99_kb": float(np.percentile(qmax, 99)),
+                        "queue_max_kb": float(qmax.max())})
+    return res
+
+
+def run_scenarios(cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: Path, jobs: int, keep: bool,
+                  case_filter: str = "") -> list[dict[str, Any]]:
+    cases = [c for c in cfg["eval"].get("scenarios", []) if case_filter in c["name"]]
+    jobs = jobs or os.cpu_count() or 1
+    tasks = [(c, ctrl, folder / c["name"] / ctrl.label) for c in cases for ctrl in ctrls]
+
+    def one(task: tuple) -> dict[str, Any]:
+        case, ctrl, out = task
+        spec = rl_env.scenario_case_spec(case)
+        info = rl_env.run_episode(spec, ctrl, out, log=False)
+        res: dict[str, Any] = {"kind": "scenario", "case": case["name"], "scenario": case["scenario"],
+                               "held_out": int(case["scenario"] in cfg["scenarios"]["held_out"]
+                                               or float(case.get("link_delay_us", 2.0))
+                                               in map(float, cfg["scenarios"]["held_out_link_delays_us"])),
+                               "controller": ctrl.label, "status": info["status"]}
+        if info["status"] == "ok":
+            res.update(scenario_metrics(out))
+        if not keep:
+            import shutil
+            shutil.rmtree(out, ignore_errors=True)
+        return res
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        rows = list(pool.map(one, tasks))
+    # the logs list finished flows only: count what a controller left unfinished against the best controller
+    for c in cases:
+        same = [r for r in rows if r["case"] == c["name"]]
+        most = max((int(r.get("flows", 0)) for r in same), default=0)
+        for r in same:
+            r["unfinished_vs_best"] = most - int(r.get("flows", 0))
+    return rows
+
+
 def controllers(module: Module, spec: str, policy: Path | None, run: str) -> list[rl_env.Controller]:
     out = []
     for item in [s.strip() for s in spec.split(",") if s.strip()]:
@@ -168,23 +233,36 @@ def controllers(module: Module, spec: str, policy: Path | None, run: str) -> lis
     return out
 
 
-def run(module: Module, args: Any) -> None:
-    cfg = rl_config.override(rl_config.load(module, args.config), args.set)
-    if not cfg["eval"]["cases"]:
-        raise SystemExit(f"{cfg['_path']}: no [[eval.cases]]")
-    ctrls = controllers(module, args.cc, args.policy, args.run or "main")
-    if not args.no_build:
-        rl_env.build()
-    folder = module.out / "rl_eval" / (args.name or "latest")
-    res = run_cases(module, cfg, ctrls, folder / "runs", args.jobs, keep=True, case_filter=args.case,
-                    warmup_us=args.warmup_us)
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     keys: list[str] = []
-    for r in res:
+    for r in rows:
         keys += [k for k in r if k not in keys]
-    with open(folder / "results.csv", "w", newline="") as fh:
+    with open(path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=keys)
         w.writeheader()
-        w.writerows(res)
+        w.writerows(rows)
+
+
+def run(module: Module, args: Any) -> None:
+    cfg = rl_config.override(rl_config.load(module, args.config), args.set)
+    if not cfg["eval"]["cases"] and not cfg["eval"]["scenarios"]:
+        raise SystemExit(f"{cfg['_path']}: no [[eval.cases]] or [[eval.scenarios]]")
+    ctrls = controllers(module, args.cc, args.policy, args.run or "main")
+    if not args.no_build:
+        rl_env.build(scenarios=rl_env.scenarios_of(cfg))
+    folder = module.out / "rl_eval" / (args.name or "latest")
+    folder.mkdir(parents=True, exist_ok=True)
+    what = getattr(args, "only", "") or ""
+    res = [] if what == "scenarios" else run_cases(module, cfg, ctrls, folder / "runs", args.jobs, keep=True,
+                                                    case_filter=args.case, warmup_us=args.warmup_us)
+    sres = [] if what == "cases" else run_scenarios(cfg, ctrls, folder / "scen_runs", args.jobs,
+                                                     keep=args.keep_runs, case_filter=args.case)
+    if sres:
+        _write_csv(folder / "scenarios.csv", sres)
+    if not res:
+        _print_scenarios(sres, folder)
+        return
+    _write_csv(folder / "results.csv", res)
     # the plots are in runs/plots; move them next to the results
     (folder / "runs" / "plots").replace(folder / "plots") if (folder / "runs" / "plots").exists() else None
     if not args.keep_runs:
@@ -200,3 +278,20 @@ def run(module: Module, args: Any) -> None:
               f"{r['queue_delay_us']:6.2f}us {r['queue_delay_p99_us']:6.2f}us {r['rtt_us']:5.1f}us "
               f"{r['jain']:5.2f}")
     print(f"\n{folder / 'results.csv'}, plots in {folder / 'plots'}")
+    _print_scenarios(sres, folder)
+
+
+def _print_scenarios(rows: list[dict[str, Any]], folder: Path) -> None:
+    if not rows:
+        return
+    print(f"\n{'scenario':30s} {'controller':20s} {'slow p50':>8s} {'p99':>7s} {'Gb/s':>7s} {'q mean':>8s} "
+          f"{'q p99':>8s} {'flows':>5s} {'unfin.':>6s}")
+    for r in rows:
+        name = r["case"] + (" (held out)" if r["held_out"] else "")
+        if r["status"] != "ok" or "fct_slowdown_p50" not in r:
+            print(f"{name:30s} {r['controller']:20s} {r['status']} {r.get('flows', '')} flows")
+            continue
+        print(f"{name:30s} {r['controller']:20s} {r['fct_slowdown_p50']:8.2f} {r['fct_slowdown_p99']:7.2f} "
+              f"{r['goodput_gbps']:7.1f} {r.get('queue_mean_kb', float('nan')):6.1f}KB "
+              f"{r.get('queue_p99_kb', float('nan')):6.1f}KB {r['flows']:5d} {r['unfinished_vs_best']:6d}")
+    print(f"\n{folder / 'scenarios.csv'}")

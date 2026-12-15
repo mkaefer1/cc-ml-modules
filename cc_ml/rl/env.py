@@ -1,6 +1,14 @@
-"""The environment: episodes of the ns-3 scenario rdma_rl_link.
+"""The environment: episodes of ns-3 scenarios.
 
-An episode is one simulation with one set of link parameters (EpisodeSpec, drawn from the ranges of rl.toml [env]).
+An episode is one simulation. Two kinds, mixed by rl.toml env.scenario_share:
+
+- EpisodeSpec: rdma_rl_link, one bottleneck whose rate, delay, ECN settings and start rate are drawn from the
+  ranges of [env], optionally with capacity steps during the episode;
+- ScenarioSpec: one of the rdma_cc scenarios of the dataset (incast, all-to-all, rings, flows that come and go,
+  ...) from [scenarios].train, with a link delay from [scenarios].link_delays_us and ECN settings from [env].
+  [scenarios].held_out and held_out_link_delays_us are never trained on (as in behaviour cloning's test split);
+  ccml rl-eval runs them ([[eval.scenarios]]).
+
 The simulation runs the module in CC mode 12 with the policy file of the current round, samples actions around
 the policy's mean and logs every decision (decisions.bin, see transitions.py). Episodes are independent processes,
 so a round runs many of them in parallel.
@@ -25,17 +33,26 @@ CLOCK_PERIOD_NS = 4.0
 LINE_RATE_MBPS = 100000
 
 
-def binary() -> Path:
-    return NS3 / "build" / "examples" / "rdma_cc" / f"ns3.39-{SCENARIO}-optimized"
+def binary(scenario: str = SCENARIO) -> Path:
+    return NS3 / "build" / "examples" / "rdma_cc" / f"ns3.39-{scenario}-optimized"
 
 
-def build(jobs: int = 4) -> None:
-    """Builds the scenario (and the modules compiled in by ccml sim). ns-3.39's ./ns3 needs Python <= 3.13: run it
+def scenarios_of(cfg: dict[str, Any]) -> list[str]:
+    """Every ns-3 scenario a configuration runs (training, held out, evaluation)"""
+    sc = cfg.get("scenarios", {})
+    names = [SCENARIO, *sc.get("train", []), *sc.get("held_out", [])]
+    names += [c["scenario"] for c in cfg.get("eval", {}).get("scenarios", [])]
+    return list(dict.fromkeys(names))
+
+
+def build(jobs: int = 4, scenarios: list[str] | None = None) -> None:
+    """Builds the scenarios (and the modules compiled in by ccml sim). ns-3.39's ./ns3 needs Python <= 3.13: run it
     with this project's interpreter."""
     if not (OUT / "sim" / "cc_ml.cmake").is_file():
         sys.exit("out/sim/cc_ml.cmake missing: run `ccml sim` first (compiles the modules into ns-3)")
-    print(f"building ns-3 {SCENARIO} (-j {jobs})", flush=True)
-    cmd = [sys.executable, "./ns3", "build", "-j", str(jobs), SCENARIO]
+    targets = scenarios or [SCENARIO]
+    print(f"building ns-3 {' '.join(targets)} (-j {jobs})", flush=True)
+    cmd = [sys.executable, "./ns3", "build", "-j", str(jobs), *targets]
     if subprocess.run(cmd, cwd=NS3, stdout=subprocess.DEVNULL).returncode != 0:
         # a new scenario or a first cc_ml.cmake needs a configure
         subprocess.run([sys.executable, "./ns3", "configure"], cwd=NS3, stdout=subprocess.DEVNULL, check=False)
@@ -66,6 +83,7 @@ class EpisodeSpec:
     sim_stop_s: float
     capacity: str = ""
     extra: list[str] = field(default_factory=list)
+    scenario: str = SCENARIO
 
     def args(self) -> list[str]:
         a = [f"--run={self.seed}", f"--bottleneck={self.bottleneck_gbps:.6g}Gbps",
@@ -79,6 +97,32 @@ class EpisodeSpec:
         return a + self.extra
 
 
+@dataclass
+class ScenarioSpec:
+    """An rdma_cc scenario of the dataset: its own topology, flows and duration"""
+    scenario: str
+    seed: int
+    link_delay_us: float
+    kmin_kb: int
+    kmax_kb: int
+    pmax: float
+    init_rate_mbps: int = 0        # 0: line rate
+    sim_stop_s: float = 0.0        # 0: the scenario's own end
+    logs: bool = False             # queue, per-packet and DCQCN CSVs (~300 MB per run; evaluation needs the queue)
+
+    def args(self) -> list[str]:
+        a = [f"--run={self.seed}", f"--linkDelay={self.link_delay_us * 1000:.0f}ns", f"--kmin={self.kmin_kb}",
+             f"--kmax={self.kmax_kb}", f"--pmax={self.pmax:.4g}", f"--logs={'true' if self.logs else 'false'}"]
+        if self.init_rate_mbps:
+            a.append(f"--initRate={self.init_rate_mbps}")
+        if self.sim_stop_s:
+            a.append(f"--simStop={self.sim_stop_s:.9g}")
+        return a
+
+
+Spec = EpisodeSpec | ScenarioSpec
+
+
 def _uniform(rng: np.random.Generator, r: Any) -> float:
     if isinstance(r, (int, float)):
         return float(r)
@@ -90,13 +134,43 @@ def sim_stop_s(module: Module, decisions: int, senders: int, start_gap_us: float
     return ((decisions + 2) * infer_interval_ns(module) + 20000.0) * 1e-9 + (senders - 1) * start_gap_us * 1e-6
 
 
-def sample_spec(module: Module, env: dict[str, Any], rng: np.random.Generator) -> EpisodeSpec:
-    """One episode's parameters from the ranges of rl.toml [env]"""
+def _capacity_steps(env: dict[str, Any], rng: np.random.Generator, duration_us: float) -> str:
+    """--capacity of rdma_rl_link: env.capacity_changes changes at random times to rates of env.bottleneck_gbps"""
+    lo, hi = (int(v) for v in env["capacity_changes"])
+    n = int(rng.integers(lo, hi + 1))
+    times = np.sort(rng.uniform(0.1, 0.9, n)) * duration_us
+    return ",".join(f"{t:.0f}:{_uniform(rng, env['bottleneck_gbps']):.4g}Gbps" for t in times)
+
+
+def _sample_scenario(env: dict[str, Any], sc: dict[str, Any], rng: np.random.Generator) -> ScenarioSpec:
+    kmin = _uniform(rng, env["kmin_kb"])
+    return ScenarioSpec(
+        scenario=str(rng.choice(sc["train"])),
+        seed=int(rng.integers(1, 2**31 - 1)),
+        link_delay_us=float(rng.choice(sc["link_delays_us"])),
+        kmin_kb=max(1, round(kmin)),
+        kmax_kb=max(2, round(kmin * _uniform(rng, env["kmax_factor"]))),
+        pmax=_uniform(rng, env["pmax"]),
+        init_rate_mbps=int(_uniform(rng, sc["init_rate_frac"]) * LINE_RATE_MBPS),
+    )
+
+
+def sample_spec(module: Module, env: dict[str, Any], rng: np.random.Generator,
+                scenarios: dict[str, Any] | None = None) -> Spec:
+    """One episode: an rdma_cc scenario with probability env.scenario_share (when [scenarios].train is set),
+    otherwise rdma_rl_link with parameters from the ranges of rl.toml [env]"""
+    share = float(env.get("scenario_share", 0.0))
+    if scenarios and scenarios.get("train") and share > 0 and rng.random() < share:
+        return _sample_scenario(env, scenarios, rng)
     bott = _uniform(rng, env["bottleneck_gbps"])
     kmin = _uniform(rng, env["kmin_kb"])
     senders = int(env["senders"])
     gap = _uniform(rng, env["start_gap_us"])
     init = _uniform(rng, env["init_rate_frac"]) * bott * 1000
+    stop = sim_stop_s(module, int(env["decisions"]), senders, gap)
+    capacity = ""
+    if float(env.get("capacity_change_prob", 0.0)) > rng.random():
+        capacity = _capacity_steps(env, rng, stop * 1e6)
     return EpisodeSpec(
         seed=int(rng.integers(1, 2**31 - 1)),
         bottleneck_gbps=bott,
@@ -108,7 +182,18 @@ def sample_spec(module: Module, env: dict[str, Any], rng: np.random.Generator) -
         window_pkts=int(env["window_pkts"]),
         senders=senders,
         start_gap_us=gap,
-        sim_stop_s=sim_stop_s(module, int(env["decisions"]), senders, gap),
+        sim_stop_s=stop,
+        capacity=capacity,
+    )
+
+
+def scenario_case_spec(case: dict[str, Any]) -> ScenarioSpec:
+    """An evaluation scenario of rl.toml [[eval.scenarios]]"""
+    return ScenarioSpec(
+        scenario=case["scenario"], seed=int(case.get("seed", 1)),
+        link_delay_us=float(case.get("link_delay_us", 2.0)), kmin_kb=int(case.get("kmin_kb", 50)),
+        kmax_kb=int(case.get("kmax_kb", 250)), pmax=float(case.get("pmax", 0.5)),
+        sim_stop_s=float(case.get("sim_stop_ms", 0.0)) * 1e-3, logs=True,
     )
 
 
@@ -171,14 +256,16 @@ class Controller:
         return a
 
 
-def run_episode(spec: EpisodeSpec, ctrl: Controller, out: Path, log: bool = True, samples: bool = False,
+def run_episode(spec: Spec, ctrl: Controller, out: Path, log: bool = True, samples: bool = False,
                 timeout_s: float = 3600) -> dict[str, Any]:
-    """Runs one simulation into out/. Returns link.json plus status."""
+    """Runs one simulation into out/. Returns the link (link.json of rdma_rl_link; for an rdma_cc scenario its
+    params.json with bottleneck_bps 0 and base_rtt_ns None: unknown) plus status."""
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    args = [str(binary()), f"--outDir={out}", *spec.args(), *ctrl.args(log),
-            f"--sampleNs={4096 if samples else 0}"]
+    args = [str(binary(spec.scenario)), f"--outDir={out}", *spec.args(), *ctrl.args(log)]
+    if isinstance(spec, EpisodeSpec):
+        args.append(f"--sampleNs={4096 if samples else 0}")
     (out / "episode.json").write_text(json.dumps({"spec": asdict(spec), "controller": ctrl.label,
                                                    "args": args}, indent=1, default=str) + "\n")
     try:
@@ -189,10 +276,19 @@ def run_episode(spec: EpisodeSpec, ctrl: Controller, out: Path, log: bool = True
     if proc.returncode != 0:
         tail = (proc.stdout + proc.stderr).strip().splitlines()[-3:]
         return {"status": f"exit {proc.returncode}: {' | '.join(tail)}"}
-    info = json.loads((out / "link.json").read_text())
+    if isinstance(spec, EpisodeSpec):
+        info = json.loads((out / "link.json").read_text())
+    else:
+        info = json.loads((out / "params.json").read_text())
+        info.update({"scenario": spec.scenario, "bottleneck_bps": 0.0, "base_rtt_ns": None})
     info["status"] = "ok"
     return info
 
 
-def episodes_per_round(steps: int, decisions: int, senders: int) -> int:
-    return max(1, math.ceil(steps / max(1, (decisions - 2) * senders)))
+def episodes_per_round(steps: int, env: dict[str, Any], scenarios: dict[str, Any] | None = None) -> int:
+    """Episodes for about `steps` decisions: a link episode gives (decisions - 2) x senders, a scenario episode
+    (capped) env.max_steps_per_episode"""
+    link = max(1, (int(env["decisions"]) - 2) * int(env["senders"]))
+    share = float(env.get("scenario_share", 0.0)) if scenarios and scenarios.get("train") else 0.0
+    per_ep = (1 - share) * link + share * int(env.get("max_steps_per_episode", 2048))
+    return max(1, math.ceil(steps / per_ep))

@@ -1,5 +1,7 @@
-# Reinforcement learning of rl_general (read by `ccml rl rl_general`, `ccml rl-eval`, `ccml rl-export`).
-# PPO in ns-3 (scenario rdma_rl_link), oriented at Aurora (wiki/rl-aurora-comparison.md). See wiki/rl-training.md.
+# Reinforcement learning of rl_general (read by `ccml rl rl_general`, `ccml rl-eval`, `ccml rl-export`, `ccml rl-qat`).
+# PPO in ns-3, oriented at Aurora (wiki/rl-aurora-comparison.md), on a mixture of randomized single links
+# (rdma_rl_link) and the rdma_cc scenarios of the behaviour-cloning dataset, with the same held-out split.
+# See wiki/rl-training.md.
 
 seed = 0
 init = "bc"                   # "scratch" or "bc": start from the behaviour-cloned actor (ccml train rl_general)
@@ -10,9 +12,13 @@ log_std_min = -4.0
 critic_context = true         # the critic also sees the episode's bottleneck rate and base RTT (never the actor)
 
 [env]
-# Per episode one value is drawn uniformly from each range (Aurora: link 100-500 pkt/s, latency 50-500 ms, ...)
-decisions = 400               # inference points per flow: 400 x 16.4 us = 6.6 ms simulated
-bottleneck_gbps = [20.0, 100.0]
+# An episode is an rdma_cc scenario with probability scenario_share, otherwise rdma_rl_link with one value drawn
+# uniformly from each range below (Aurora: link 100-500 pkt/s, latency 50-500 ms, ...). The ECN ranges apply to both.
+scenario_share = 0.6
+max_steps_per_episode = 2048  # decisions kept of a scenario episode (it logs 0.5k-90k), in random segments of
+segment = 256                 # this many decisions
+decisions = 400               # rdma_rl_link: inference points per flow, 400 x 16.4 us = 6.6 ms simulated
+bottleneck_gbps = [5.0, 100.0]
 link_delay_us = [0.5, 5.0]    # per link; base RTT ~ 4 x delay + serialization (2.5 .. 21 us)
 kmin_kb = [20.0, 100.0]       # ECN thresholds of the switch
 kmax_factor = [2.0, 5.0]      # kmax = kmin x factor
@@ -21,13 +27,27 @@ init_rate_frac = [0.3, 1.5]   # start rate / bottleneck (at most line rate)
 window_pkts = 64              # packets in flight per QP, as Coyote (RDMA_N_WR_OUTSTANDING)
 senders = 1                   # > 1: multi-agent (every QP is an agent, shared policy), see wiki/rl-training.md
 start_gap_us = [0.0, 0.0]     # sender i starts at i x gap
+capacity_change_prob = 0.3    # share of rdma_rl_link episodes whose bottleneck rate changes during the episode
+capacity_changes = [1, 2]     # how often (each to a rate drawn from bottleneck_gbps)
+
+[scenarios]
+# rdma_cc scenarios (ns-3 example names, as sweeps/dcqcn_base.toml). The held-out scenarios and link delay are the
+# test split of behaviour cloning (train.toml): never trained on, evaluated by [[eval.scenarios]].
+train = ["rdma_one2one", "rdma_many_to_one", "rdma_many2many", "rdma_all_to_all", "rdma_2rings",
+         "rdma_elephant_mouse", "rdma_synchronized_burst", "rdma_dynamic", "rdma_disappear"]
+held_out = ["rdma_ml", "rdma_ml2"]
+link_delays_us = [0.5, 1.0, 2.0, 5.0]
+held_out_link_delays_us = [10.0]
+init_rate_frac = [0.3, 1.0]   # start rate of every QP / line rate
 
 [reward]
-# r = throughput/capacity - latency x (RTT/base RTT - 1) - loss x NAK fraction - ecn x ECN fraction
-#     - fairness x |throughput/capacity - 1/active flows|
-# Aurora's weights normalized give latency 0.18 (10 x throughput, 1000 x latency, 2000 x loss). With PFC capping the
-# queue that was too weak: PPO then kept line rate (wiki/rl-training.md, first results). 1.0 learns to hold the
-# rate at capacity. ECN not rewarded.
+# utility: r = log2(throughput / 100G) - latency x (RTT/base RTT - 1) - loss x NAK fraction - ecn x ECN fraction
+# No capacity needed (scenarios have none that is known), the same value of a relative rate change on every link,
+# and proportional fairness among flows. Base RTT: the link's, or the QP's smallest RTT sample in a scenario.
+# (kind = "capacity": throughput / bottleneck instead of the logarithm; rdma_rl_link without capacity changes only.)
+# Aurora's weights normalized give latency 0.18; with PFC capping the queue that was too weak (wiki/rl-training.md).
+kind = "utility"
+floor = 0.0009765625          # 2^-10 of line rate (~100 Mb/s): log2 never below -10
 throughput = 1.0
 latency = 1.0
 loss = 0.67
@@ -37,7 +57,7 @@ latency_cap = 20.0            # RTT/base RTT - 1 is clipped to this
 
 [ppo]
 rounds = 500
-steps_per_round = 8192        # decisions per round (~21 episodes of one flow)
+steps_per_round = 16384       # decisions per round (~11 episodes: ~7 scenarios, ~4 single links)
 gamma = 0.99
 lam = 0.95
 clip = 0.2
@@ -70,7 +90,7 @@ checkpoint_every = 5
 eval_every = 10
 
 # Evaluation cases (ccml rl-eval, and during training). Single-flow cases inside and outside the training
-# ranges, a link whose capacity changes, and several flows on one bottleneck.
+# ranges, a link whose capacity changes, and several flows on one bottleneck (rdma_rl_link).
 [[eval.cases]]
 name = "40G_2us"
 bottleneck = "40Gbps"
@@ -88,8 +108,13 @@ link_delay = "4us"
 init_rate_frac = 0.3
 
 [[eval.cases]]
-name = "10G_2us_outside"       # bottleneck below the training range
+name = "10G_2us"
 bottleneck = "10Gbps"
+link_delay = "2us"
+
+[[eval.cases]]
+name = "3G_2us_outside"        # bottleneck below the training range
+bottleneck = "3Gbps"
 link_delay = "2us"
 
 [[eval.cases]]
@@ -110,3 +135,30 @@ link_delay = "2us"
 senders = 4
 start_gap_us = 500
 sim_stop_ms = 8.0
+
+# rdma_cc scenarios (ccml rl-eval, and during training): the held-out scenarios, training scenarios at the held-out
+# link delay, and one training scenario as it was trained (reference). ECN as the sweep's first setting.
+[[eval.scenarios]]
+name = "ml_2us"
+scenario = "rdma_ml"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "ml2_2us"
+scenario = "rdma_ml2"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "incast_10us"
+scenario = "rdma_many_to_one"
+link_delay_us = 10.0
+
+[[eval.scenarios]]
+name = "dynamic_10us"
+scenario = "rdma_dynamic"
+link_delay_us = 10.0
+
+[[eval.scenarios]]
+name = "incast_2us"
+scenario = "rdma_many_to_one"
+link_delay_us = 2.0

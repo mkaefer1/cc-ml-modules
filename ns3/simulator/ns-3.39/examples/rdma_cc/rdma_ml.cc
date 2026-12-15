@@ -877,6 +877,7 @@ void SetRoutingEntries()
 // ---------------------------------------------------------------------------
 void LogDcqcnState()
 {
+    if (!LOGS) return;
     auto snapshot = activeFlows;
     for (auto &kv : snapshot) {
         uint32_t src   = kv.first.src;
@@ -906,7 +907,7 @@ void LogDcqcnState()
 void LogPacketEvent(Ptr<RdmaQueuePair> qp, CustomHeader &ch,
                     const std::string& event_type)
 {
-    if (!packet_log) return;
+    if (!packet_log || !LOGS) return;
     uint32_t sender_id   = ip_to_node_id(qp->sip);
     uint32_t receiver_id = ip_to_node_id(qp->dip);
     uint8_t cnp = (ch.ack.flags >> qbbHeader::FLAG_CNP) & 1;
@@ -930,7 +931,7 @@ void LogPacketEvent(Ptr<RdmaQueuePair> qp, CustomHeader &ch,
 void LogPacketEventRec(Ptr<RdmaRxQueuePair> qp, CustomHeader &ch,
                        const std::string& event_type)
 {
-    if (!packet_log) return;
+    if (!packet_log || !LOGS) return;
     uint32_t sender_id   = (qp->sip >> 8) & 0xffffu;
     uint32_t receiver_id = (qp->dip >> 8) & 0xffffu;
     uint8_t  ecnbits     = ch.GetIpv4EcnBits();
@@ -948,6 +949,7 @@ void LogPacketEventRec(Ptr<RdmaRxQueuePair> qp, CustomHeader &ch,
 
 void monitor_buffer(NodeContainer *nc)
 {
+    if (!LOGS) return;
     uint64_t now = Simulator::Now().GetNanoSeconds();
     for (uint32_t i = 0; i < nc->GetN(); i++) {
         if (nc->Get(i)->GetNodeType() != 1) continue;

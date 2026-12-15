@@ -57,6 +57,7 @@ std::string LINK_DELAY = "1us";    // propagation delay of every link: sets the 
 std::string OUT_DIR = "";          // output folder; empty: the scenario's default data_out/<scenario>/<cc>
 uint32_t RUN = 1;                  // random seed: ns-3 run number (ECN marking and other randomness) and srand()
 bool PCAP = false;                 // packet captures (several 100 MB per run)
+bool LOGS = true;                  // queue, per-packet and DCQCN-state CSVs (false: only FCT and params; training)
 
 // ---------------------------------------------------------------------------------------------------------------
 // cc-ml-modules module (CC mode 12 on the hosts; the switches keep the scenario's mode, i.e. ECN marking)
@@ -92,6 +93,7 @@ ParseScenarioArgs(int argc, char* argv[])
     cmd.AddValue("pmax", "ECN marking probability at Kmax", PMAX_100G);
     cmd.AddValue("simStop", "Simulation end (s)", SIM_STOP_S);
     cmd.AddValue("pcap", "Write packet captures", PCAP);
+    cmd.AddValue("logs", "Write the queue, per-packet and DCQCN-state CSVs (false for training: only FCT and params)", LOGS);
     cmd.AddValue("ewmaGain", "DCQCN g", EWMA_GAIN);
     cmd.AddValue("alphaResume", "DCQCN K: alpha update interval (us)", ALPHA_RESUME);
     cmd.AddValue("rpTimer", "DCQCN T: rate increase timer (us)", RP_TIMER);

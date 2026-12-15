@@ -217,6 +217,7 @@ void SetRoutingEntries()
 // ---------------------------------------------------------------------------
 void LogDcqcnState()
 {
+    if (!LOGS) return;
     Ptr<RdmaDriver>    rdmaA = n.Get(0)->GetObject<RdmaDriver>();
     // Identify the QP by (dip, sport, pg) — same values used in RdmaClientHelper.
     Ptr<RdmaQueuePair> qp    = rdmaA->m_rdma->GetQp(serverAddress[1].Get(), 10000, 3);
@@ -240,7 +241,7 @@ void LogDcqcnState()
 
 void LogPacketEvent(Ptr<RdmaQueuePair> qp, CustomHeader &ch, const std::string& event_type)
 {
-    if (!packet_log) return;
+    if (!packet_log || !LOGS) return;
     
     uint32_t sender_id = ip_to_node_id(qp->sip);
     uint32_t receiver_id = ip_to_node_id(qp->dip);
@@ -273,7 +274,7 @@ void LogPacketEvent(Ptr<RdmaQueuePair> qp, CustomHeader &ch, const std::string& 
 }
 void LogPacketEventRec(Ptr<RdmaRxQueuePair> qp, CustomHeader &ch, const std::string& event_type)
 {
-    if (!packet_log) return;
+    if (!packet_log || !LOGS) return;
     
     uint32_t sender_id = (qp->sip >> 8) & 0xffffu;
     uint32_t receiver_id = (qp->dip >> 8) & 0xffffu;
@@ -297,6 +298,7 @@ void LogPacketEventRec(Ptr<RdmaRxQueuePair> qp, CustomHeader &ch, const std::str
     fflush(packet_log);
 }
 void monitor_buffer(NodeContainer *n) {
+    if (!LOGS) return;
     uint64_t now = Simulator::Now().GetNanoSeconds();
 
     for (uint32_t i = 0; i < n->GetN(); i++) {
