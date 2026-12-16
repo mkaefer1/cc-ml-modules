@@ -31,11 +31,26 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+
+# ------------------------------------------------------------------------------------------------------------------
+# Parameters
+# ------------------------------------------------------------------------------------------------------------------
+# Hidden-layer activations by name, as written in MLP files and network.py (relu, tanh).
 ACTIVATIONS: dict[str, type[nn.Module]] = {"relu": nn.ReLU, "tanh": nn.Tanh}
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# Networks: policies and critic
+# ------------------------------------------------------------------------------------------------------------------
 class Mlp(nn.Module):
-    """Linear layers with an activation in between, linear output"""
+    """A fully connected network: linear layers with an activation after each hidden layer, linear output.
+
+    Args:
+        n_in: number of inputs.
+        hidden: sizes of the hidden layers, e.g. (32, 16).
+        n_out: number of outputs.
+        act: activation of the hidden layers, a key of ACTIVATIONS.
+    """
 
     def __init__(self, n_in: int, hidden: tuple[int, ...], n_out: int, act: str = "relu") -> None:
         super().__init__()
@@ -49,22 +64,47 @@ class Mlp(nn.Module):
         self.act = act
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Applies the network: [batch, n_in] -> [batch, n_out]."""
         return self.net(x)
 
     def linears(self) -> list[nn.Linear]:
+        """The linear layers in order (what an MLP file stores, and what a warm start copies into)."""
         return [m for m in self.net if isinstance(m, nn.Linear)]
 
 
 class _Gaussian(nn.Module):
-    """y ~ Normal(forward(x), exp(log_std)), one action"""
+    """Base of the policies: a Gaussian over one action, y ~ Normal(forward(x), exp(log_std)).
+
+    Subclasses define forward (the mean) and the parameter log_std. sigma does not depend on the state; PPO learns
+    it as one parameter, so exploration shrinks as training goes on.
+    """
     log_std: nn.Parameter
 
     def dist(self, x: torch.Tensor) -> torch.distributions.Normal:
+        """The action distribution for a batch of states.
+
+        Args:
+            x: [batch, n_features] states.
+
+        Returns:
+            Normal(mean(x), exp(log_std)), one distribution per state.
+        """
         return torch.distributions.Normal(self(x), self.log_std.exp().expand(x.shape[0]))
 
 
 class GaussianPolicy(_Gaussian):
-    """Float MLP mean"""
+    """The float policy of ccml rl: a float MLP as the mean of the action distribution.
+
+    The last layer starts with tiny weights (uniform in +-0.001) and zero bias, so a policy trained from scratch
+    starts near y = 0: "keep the rate". With init = bc its weights are replaced by the behaviour-cloned actor's
+    (copy_actor_into).
+
+    Args:
+        n_features: number of features (the policy's inputs).
+        hidden: sizes of the hidden layers; must equal the module's actor for a warm start.
+        act: activation of the hidden layers.
+        log_std: initial log of sigma ([policy].log_std_init).
+    """
 
     def __init__(self, n_features: int, hidden: tuple[int, ...], act: str = "relu", log_std: float = -1.5) -> None:
         super().__init__()
@@ -76,11 +116,20 @@ class GaussianPolicy(_Gaussian):
         nn.init.zeros_(last.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """The mean action for a batch of states: [batch, n_features] -> [batch]."""
         return self.mean(x).squeeze(-1)
 
 
 class QuantPolicy(_Gaussian):
-    """The module's quantized actor (Brevitas) as the mean: what the FPGA runs"""
+    """The policy of ccml rl-qat: the module's quantized actor (Brevitas) as the mean.
+
+    The actor is exactly the network that ccml convert turns into firmware; ns-3 runs it bit-exactly from the
+    version-2 MLP file (write_qmlp). PPO's gradients pass its quantizers as straight-through estimates.
+
+    Args:
+        actor: the module's actor (network.build_export_model()), with the weights to start from.
+        log_std: log of sigma to start with (usually the float run's last value).
+    """
 
     def __init__(self, actor: nn.Module, log_std: float) -> None:
         super().__init__()
@@ -88,21 +137,44 @@ class QuantPolicy(_Gaussian):
         self.log_std = nn.Parameter(torch.tensor(float(log_std)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """The mean action for a batch of states, the actor's quantized output: [batch, n_features] -> [batch]."""
         return self.actor(x).reshape(x.shape[0])
 
 
 class Critic(nn.Module):
+    """The value network: predicts the return (discounted future reward) from a state.
+
+    Used only in training, never on the FPGA, so it is a float MLP and may see more than the policy (the episode
+    context, see rollout.context_of).
+
+    Args:
+        n_in: number of inputs (features, plus the context if [policy].critic_context).
+        hidden: sizes of the hidden layers.
+        act: activation of the hidden layers.
+    """
     def __init__(self, n_in: int, hidden: tuple[int, ...], act: str = "relu") -> None:
         super().__init__()
         self.v = Mlp(n_in, hidden, 1, act)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """The value of each state: [batch, n_in] -> [batch]."""
         return self.v(x).squeeze(-1)
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# MLP files (the policy as ns-3 reads it)
+# ------------------------------------------------------------------------------------------------------------------
 def write_mlp(policy: GaussianPolicy, path: Path) -> None:
-    """The policy in the text format of ns-3's cc-ml.cc (ccml_mlp 1). Written to a temporary file first, so a
-    running simulation never reads half a file."""
+    """Writes the float policy as MLP file version 1, the text format that ns-3's cc-ml.cc reads (see the module
+    docstring).
+
+    The file is written to <path>.tmp first and then renamed, so a simulation that reads it at the same time never
+    sees half a file. Weights with 9 significant digits (float32 precision).
+
+    Args:
+        policy: the float policy.
+        path: the file to write, e.g. <run>/policy.mlp.
+    """
     lines = ["ccml_mlp 1", f"log_std {policy.log_std.item():.9g}"]
     lin = policy.mean.linears()
     lines.append(f"layers {len(lin)}")
@@ -119,48 +191,20 @@ def write_mlp(policy: GaussianPolicy, path: Path) -> None:
     tmp.replace(path)
 
 
-def _quant_spec(module: nn.Module) -> tuple[float, int, int]:
-    """(scale, min, max) of a Brevitas activation quantizer (QuantIdentity, QuantReLU)"""
-    q = module.act_quant
-    scale = float(q.scale().item())
-    bits = int(q.bit_width().item())
-    if q.is_signed:
-        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-        if q.is_narrow_range:
-            lo += 1
-    else:
-        lo, hi = 0, (1 << bits) - 1
-    return scale, lo, hi
-
-
-@torch.no_grad()
-def quant_layers(actor: nn.Module) -> tuple[tuple[float, int, int], list[dict]]:
-    """The actor's layers with quantized weights and formats. Expects the structure of the module networks:
-    QuantIdentity (input), then QuantLinear [QuantReLU] ..., then QuantIdentity (output)."""
-    import brevitas.nn as qnn
-    seq = [m for m in actor.modules() if isinstance(m, (qnn.QuantIdentity, qnn.QuantLinear, qnn.QuantReLU))]
-    if len(seq) < 3 or not isinstance(seq[0], qnn.QuantIdentity) or not isinstance(seq[-1], qnn.QuantIdentity):
-        raise SystemExit("actor: expected QuantIdentity, QuantLinear [QuantReLU] ..., QuantIdentity")
-    layers: list[dict] = []
-    for i, m in enumerate(seq[1:-1], start=1):
-        if isinstance(m, qnn.QuantLinear):
-            nxt = seq[i + 1]
-            relu = isinstance(nxt, qnn.QuantReLU)
-            if not relu and nxt is not seq[-1]:
-                raise SystemExit("actor: a QuantLinear without activation must be the last layer")
-            layers.append({
-                "w": m.quant_weight().value.double().cpu().numpy(),
-                "b": m.quant_bias().value.double().cpu().numpy(),
-                "act": "relu" if relu else "linear",
-                "q": _quant_spec(nxt if relu else seq[-1]),
-            })
-        elif not isinstance(m, qnn.QuantReLU) or not isinstance(seq[i - 1], qnn.QuantLinear):
-            raise SystemExit(f"actor: unexpected {type(m).__name__}")
-    return _quant_spec(seq[0]), layers
-
-
 def write_qmlp(policy: QuantPolicy, path: Path) -> None:
-    """The quantized policy in MLP file version 2 (see the module docstring)"""
+    """Writes the quantized policy as MLP file version 2: weights and biases on their fixed-point grids, and the
+    quantizer of the input and of every layer's output (scale, integer range).
+
+    ns-3 rounds and saturates with these formats exactly as Brevitas does, so the simulated policy is the network
+    that becomes firmware. Numbers with 17 significant digits (exact doubles). Written atomically like write_mlp.
+
+    Args:
+        policy: the quantized policy.
+        path: the file to write.
+
+    Raises:
+        SystemExit: if the actor does not have the expected structure (see quant_layers).
+    """
     inp, layers = quant_layers(policy.actor)
     lines = ["ccml_mlp 2", f"log_std {policy.log_std.item():.9g}", f"input_quant {inp[0]:.17g} {inp[1]} {inp[2]}",
              f"layers {len(layers)}"]
@@ -176,47 +220,21 @@ def write_qmlp(policy: QuantPolicy, path: Path) -> None:
     tmp.replace(path)
 
 
-def mlp_file_forward(path: Path, x: np.ndarray) -> np.ndarray:
-    """Reference of cc-ml.cc's forward pass (both versions) in float64, for tests"""
-    tok = path.read_text().split()
-    version = int(tok[1])
-    pos = 4
-    inp = None
-    if version == 2:
-        inp = (float(tok[pos + 1]), int(tok[pos + 2]), int(tok[pos + 3]))
-        pos += 4
-    n = int(tok[pos + 1])
-    pos += 2
-
-    def quant(v: np.ndarray, q: tuple[float, int, int]) -> np.ndarray:
-        return np.clip(np.rint(v / q[0]), q[1], q[2]) * q[0] if q[0] > 0 else v
-
-    a = x.astype(np.float64)
-    if inp:
-        a = quant(a, inp)
-    for _ in range(n):
-        n_in, n_out, act = int(tok[pos]), int(tok[pos + 1]), tok[pos + 2]
-        pos += 3
-        q = None
-        if version == 2:
-            q = (float(tok[pos]), int(tok[pos + 1]), int(tok[pos + 2]))
-            pos += 3
-        w = np.array(tok[pos:pos + n_in * n_out], dtype=np.float64).reshape(n_out, n_in)
-        pos += n_in * n_out
-        b = np.array(tok[pos:pos + n_out], dtype=np.float64)
-        pos += n_out
-        a = a @ w.T + b
-        if act == "relu":
-            a = np.maximum(a, 0)
-        elif act == "tanh":
-            a = np.tanh(a)
-        if q:
-            a = quant(a, q)
-    return a[:, 0]
-
-
 def read_mlp(path: Path) -> GaussianPolicy:
-    """A policy from an MLP file (inverse of write_mlp)"""
+    """Reads a float policy from an MLP file version 1 (the inverse of write_mlp).
+
+    The hidden activation is taken from the first layer; sigma from the file's log_std. Used by ccml rl-export to
+    distill a run's policy.
+
+    Args:
+        path: an MLP file version 1.
+
+    Returns:
+        The GaussianPolicy with the file's weights.
+
+    Raises:
+        AssertionError: if the file is not version 1 (a quantized policy cannot be read back as a float one).
+    """
     tok = path.read_text().split()
     assert tok[0] == "ccml_mlp" and tok[1] == "1", f"{path}: not a ccml_mlp 1 file (a float policy)"
     log_std = float(tok[3])
@@ -243,10 +261,76 @@ def read_mlp(path: Path) -> GaussianPolicy:
     return policy
 
 
+def mlp_file_forward(path: Path, x: np.ndarray) -> np.ndarray:
+    """Computes the mean action from an MLP file the way ns-3's cc-ml.cc does, in float64: a reference for tests.
+
+    Version 1: linear layers with their activations. Version 2 additionally quantizes the input and every layer's
+    output: clamp(round_half_even(v / scale), min, max) x scale. Comparing this with the policy in PyTorch, and with
+    the means ns-3 logs, checks that ns-3 runs the trained network exactly.
+
+    Args:
+        path: an MLP file, version 1 or 2.
+        x: [batch, n_features] states.
+
+    Returns:
+        [batch] the mean actions.
+    """
+    tok = path.read_text().split()
+    version = int(tok[1])
+    pos = 4
+    inp = None
+    if version == 2:
+        inp = (float(tok[pos + 1]), int(tok[pos + 2]), int(tok[pos + 3]))
+        pos += 4
+    n = int(tok[pos + 1])
+    pos += 2
+
+    def quant(v: np.ndarray, q: tuple[float, int, int]) -> np.ndarray:
+        """A quantizer of the file: rounds half to even onto the grid and saturates; scale 0 = none."""
+        return np.clip(np.rint(v / q[0]), q[1], q[2]) * q[0] if q[0] > 0 else v
+
+    a = x.astype(np.float64)
+    if inp:
+        a = quant(a, inp)
+    for _ in range(n):
+        n_in, n_out, act = int(tok[pos]), int(tok[pos + 1]), tok[pos + 2]
+        pos += 3
+        q = None
+        if version == 2:
+            q = (float(tok[pos]), int(tok[pos + 1]), int(tok[pos + 2]))
+            pos += 3
+        w = np.array(tok[pos:pos + n_in * n_out], dtype=np.float64).reshape(n_out, n_in)
+        pos += n_in * n_out
+        b = np.array(tok[pos:pos + n_out], dtype=np.float64)
+        pos += n_out
+        a = a @ w.T + b
+        if act == "relu":
+            a = np.maximum(a, 0)
+        elif act == "tanh":
+            a = np.tanh(a)
+        if q:
+            a = quant(a, q)
+    return a[:, 0]
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Warm start from the behaviour-cloned actor
+# ------------------------------------------------------------------------------------------------------------------
 def copy_actor_into(policy: GaussianPolicy, actor: nn.Module) -> None:
-    """Warm start: the weights of the module's actor (network.py, Brevitas, e.g. after behaviour cloning) into the
-    policy's mean. Needs the same layer sizes. The actor's quantization (inputs, activations, output) is not
-    copied: the float policy starts as a close approximation of it."""
+    """Warm start: copies the weights of the module's actor (e.g. after behaviour cloning) into the float policy's
+    mean.
+
+    The actor's linear layers (Brevitas QuantLinear is an nn.Linear) are copied in order; their float weights are
+    used, the quantization of inputs, activations and output is not copied. The float policy so starts as a close
+    approximation of the actor.
+
+    Args:
+        policy: the float policy; changed in place.
+        actor: the module's actor (network.build_export_model()) with the weights to copy.
+
+    Raises:
+        SystemExit: if the layer sizes differ (network.py's HIDDEN must match the actor's).
+    """
     src = [m for m in actor.modules() if isinstance(m, nn.Linear)]   # brevitas QuantLinear is an nn.Linear
     dst = policy.mean.linears()
     if [(m.in_features, m.out_features) for m in src] != [(m.in_features, m.out_features) for m in dst]:
@@ -256,3 +340,70 @@ def copy_actor_into(policy: GaussianPolicy, actor: nn.Module) -> None:
         for s, d in zip(src, dst):
             d.weight.copy_(s.weight.detach().float())
             d.bias.copy_(s.bias.detach().float())
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------------------------------------------
+@torch.no_grad()
+def quant_layers(actor: nn.Module) -> tuple[tuple[float, int, int], list[dict]]:
+    """Extracts the quantized actor's arithmetic: quantized weights and biases, and the formats of every quantizer.
+
+    Expects the structure of the module networks: QuantIdentity (input), then QuantLinear followed by QuantReLU for
+    each hidden layer, a last QuantLinear, then QuantIdentity (output). Weights and biases are taken already
+    quantized (quant_weight, quant_bias), so they lie on their grids.
+
+    Args:
+        actor: the module's actor.
+
+    Returns:
+        (input quantizer, layers): the input's (scale, min, max), and per linear layer a dict with w [out, in] and b
+        [out] (float64 numpy), act ("relu" or "linear") and q, the (scale, min, max) of its output quantizer.
+
+    Raises:
+        SystemExit: if the actor has another structure.
+    """
+    import brevitas.nn as qnn
+    seq = [m for m in actor.modules() if isinstance(m, (qnn.QuantIdentity, qnn.QuantLinear, qnn.QuantReLU))]
+    if len(seq) < 3 or not isinstance(seq[0], qnn.QuantIdentity) or not isinstance(seq[-1], qnn.QuantIdentity):
+        raise SystemExit("actor: expected QuantIdentity, QuantLinear [QuantReLU] ..., QuantIdentity")
+    layers: list[dict] = []
+    for i, m in enumerate(seq[1:-1], start=1):
+        if isinstance(m, qnn.QuantLinear):
+            nxt = seq[i + 1]
+            relu = isinstance(nxt, qnn.QuantReLU)
+            if not relu and nxt is not seq[-1]:
+                raise SystemExit("actor: a QuantLinear without activation must be the last layer")
+            layers.append({
+                "w": m.quant_weight().value.double().cpu().numpy(),
+                "b": m.quant_bias().value.double().cpu().numpy(),
+                "act": "relu" if relu else "linear",
+                "q": _quant_spec(nxt if relu else seq[-1]),
+            })
+        elif not isinstance(m, qnn.QuantReLU) or not isinstance(seq[i - 1], qnn.QuantLinear):
+            raise SystemExit(f"actor: unexpected {type(m).__name__}")
+    return _quant_spec(seq[0]), layers
+
+
+def _quant_spec(module: nn.Module) -> tuple[float, int, int]:
+    """The format of a Brevitas activation quantizer as (scale, min, max).
+
+    A value v is quantized to clamp(round(v / scale), min, max) x scale. The integer range follows from the bit width
+    and the signedness: signed [-2^(b-1), 2^(b-1) - 1] (narrow range: from -2^(b-1) + 1), unsigned [0, 2^b - 1].
+
+    Args:
+        module: a QuantIdentity or QuantReLU.
+
+    Returns:
+        (scale, min, max).
+    """
+    q = module.act_quant
+    scale = float(q.scale().item())
+    bits = int(q.bit_width().item())
+    if q.is_signed:
+        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+        if q.is_narrow_range:
+            lo += 1
+    else:
+        lo, hi = 0, (1 << bits) - 1
+    return scale, lo, hi

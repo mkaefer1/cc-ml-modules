@@ -19,8 +19,19 @@ from brevitas.quant import (
 from cc_ml.contract import ACTION_BITS, FEATURE_BITS
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# Quantizers of the network's ports
+# ------------------------------------------------------------------------------------------------------------------
 def input_quant() -> qnn.QuantIdentity:
-    """ap_fixed<16,1>: constant scale 2^-15 (not learned, so it always matches the feature format)."""
+    """The first layer of every network: quantizes its input to the feature format ap_fixed<16,1>.
+
+    16 bits with the constant scale 2^-15: range [-1, 1), step 2^-15. The scale is not learned, so it always equals
+    the format the feature sets produce; inputs already on that grid pass unchanged. Returns a QuantTensor, so the
+    next layer knows the input's scale.
+
+    Returns:
+        The Brevitas QuantIdentity.
+    """
     return qnn.QuantIdentity(
         act_quant=Int8ActPerTensorFixedPoint,
         bit_width=FEATURE_BITS,
@@ -31,7 +42,14 @@ def input_quant() -> qnn.QuantIdentity:
 
 
 def output_quant() -> qnn.QuantIdentity:
-    """ap_fixed<12,2>: constant scale 2^-10, range [-2, 2)."""
+    """The last layer of every network: quantizes its output to the action format ap_fixed<12,2>.
+
+    12 bits with the constant scale 2^-10: range [-2, 2), step 2^-10, the type the module's model.hpp expects. Returns
+    a plain tensor (the network's output).
+
+    Returns:
+        The Brevitas QuantIdentity.
+    """
     return qnn.QuantIdentity(
         act_quant=Int8ActPerTensorFixedPoint,
         bit_width=ACTION_BITS,
@@ -41,9 +59,24 @@ def output_quant() -> qnn.QuantIdentity:
     )
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# Quantized layers
+# ------------------------------------------------------------------------------------------------------------------
 def qlinear(n_in: int, n_out: int, weight_bits: int, bias_bits: int) -> qnn.QuantLinear:
-    """Fixed-point weights and a bias with its own power-of-two scale (independent of the input's scale, so the
-    layer also works on float inputs, e.g. the output of an input BatchNorm during training)."""
+    """A fully connected layer with fixed-point weights and bias.
+
+    Weights: weight_bits wide with a learned power-of-two scale. Bias: bias_bits wide with its own power-of-two scale,
+    independent of the input's scale, so the layer also works on float inputs (e.g. an input BatchNorm's output
+    during training, before it is folded into the layer).
+
+    Args:
+        n_in, n_out: number of inputs and outputs.
+        weight_bits: bit width of the weights.
+        bias_bits: bit width of the bias.
+
+    Returns:
+        The Brevitas QuantLinear, with a float tensor as output (the next quantizer rounds it).
+    """
     return qnn.QuantLinear(
         in_features=n_in,
         out_features=n_out,
@@ -57,7 +90,14 @@ def qlinear(n_in: int, n_out: int, weight_bits: int, bias_bits: int) -> qnn.Quan
 
 
 def qrelu(bits: int) -> qnn.QuantReLU:
-    """Unsigned fixed-point ReLU with a learned power-of-two scale."""
+    """A ReLU whose output is quantized to an unsigned fixed-point number with a learned power-of-two scale.
+
+    Args:
+        bits: bit width of the output.
+
+    Returns:
+        The Brevitas QuantReLU, with a QuantTensor as output.
+    """
     return qnn.QuantReLU(
         act_quant=Uint8ActPerTensorFixedPoint,
         bit_width=bits,

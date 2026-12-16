@@ -38,12 +38,188 @@ from cc_ml.rl import config as rl_config
 from cc_ml.rl import env as rl_env
 
 
-def read_samples(path: Path) -> dict[str, np.ndarray]:
-    data = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding=None)
-    return {k: np.atleast_1d(data[k]).astype(np.float64) for k in data.dtype.names}
+# ------------------------------------------------------------------------------------------------------------------
+# ccml rl-eval
+# ------------------------------------------------------------------------------------------------------------------
+def run(module: Module, args: Any) -> None:
+    """ccml rl-eval <module>: runs controllers on the evaluation cases and prints and saves their metrics.
+
+    Every controller of --cc (see controllers) runs every case of [[eval.cases]] (single links) and
+    [[eval.scenarios]] (rdma_cc scenarios) once, deterministically; --case filters the cases by name, --only
+    restricts to one of the two kinds. Results go to out/<module>/rl_eval/<name>/ (--name, default "latest"):
+    results.csv and plots/<case>.png for the single-link cases, scenarios.csv for the scenarios; the simulation
+    folders are deleted unless --keep-runs.
+
+    Args:
+        module: the module (its rl.toml, network and runs).
+        args: the parsed command line of ccml rl-eval (config, set, cc, policy, run, case, only, name, warmup_us,
+            jobs, keep_runs, no_build).
+
+    Raises:
+        SystemExit: if rl.toml has no evaluation cases, or a controller cannot be set up.
+    """
+    cfg = rl_config.override(rl_config.load(module, args.config), args.set)
+    if not cfg["eval"]["cases"] and not cfg["eval"]["scenarios"]:
+        raise SystemExit(f"{cfg['_path']}: no [[eval.cases]] or [[eval.scenarios]]")
+    ctrls = controllers(module, args.cc, args.policy, args.run or "main")
+    if not args.no_build:
+        rl_env.build(scenarios=rl_env.scenarios_of(cfg))
+    folder = module.out / "rl_eval" / (args.name or "latest")
+    folder.mkdir(parents=True, exist_ok=True)
+    what = getattr(args, "only", "") or ""
+    res = [] if what == "scenarios" else run_cases(module, cfg, ctrls, folder / "runs", args.jobs, keep=True,
+                                                    case_filter=args.case, warmup_us=args.warmup_us)
+    sres = [] if what == "cases" else run_scenarios(cfg, ctrls, folder / "scen_runs", args.jobs,
+                                                     keep=args.keep_runs, case_filter=args.case)
+    if sres:
+        _write_csv(folder / "scenarios.csv", sres)
+    if not res:
+        _print_scenarios(sres, folder)
+        return
+    _write_csv(folder / "results.csv", res)
+    # the plots are in runs/plots; move them next to the results
+    (folder / "runs" / "plots").replace(folder / "plots") if (folder / "runs" / "plots").exists() else None
+    if not args.keep_runs:
+        import shutil
+        shutil.rmtree(folder / "runs", ignore_errors=True)
+    print(f"{'case':24s} {'controller':20s} {'util':>6s} {'Gb/s':>7s} {'qdelay':>8s} {'q p99':>8s} "
+          f"{'rtt':>7s} {'jain':>5s}")
+    for r in res:
+        if r["status"] != "ok":
+            print(f"{r['case']:24s} {r['controller']:20s} {r['status']}")
+            continue
+        print(f"{r['case']:24s} {r['controller']:20s} {r['utilization']:6.3f} {r['throughput_gbps']:7.2f} "
+              f"{r['queue_delay_us']:6.2f}us {r['queue_delay_p99_us']:6.2f}us {r['rtt_us']:5.1f}us "
+              f"{r['jain']:5.2f}")
+    print(f"\n{folder / 'results.csv'}, plots in {folder / 'plots'}")
+    _print_scenarios(sres, folder)
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Controllers
+# ------------------------------------------------------------------------------------------------------------------
+def controllers(module: Module, spec: str, policy: Path | None, run: str) -> list[rl_env.Controller]:
+    """The controllers named by --cc.
+
+        dcqcn          ns-3's DCQCN with Coyote's parameters
+        network        the module's converted network (firmware/), bit-exact with the FPGA
+        policy         the float policy: --policy FILE, or out/<module>/rl/<run>/policy.mlp
+        qat            the fine-tuned quantized actor: out/<module>/rl/<run>/qat/policy.mlp
+        module:<name>  another module's network, e.g. module:ml_general
+
+    Args:
+        module: the evaluated module.
+        spec: the comma-separated list of --cc.
+        policy: --policy, a policy file for "policy".
+        run: the run whose policy files are used.
+
+    Returns:
+        The controllers, in the order given.
+
+    Raises:
+        SystemExit: for an unknown name or a missing policy file.
+    """
+    out = []
+    for item in [s.strip() for s in spec.split(",") if s.strip()]:
+        if item == "dcqcn":
+            out.append(rl_env.Controller("dcqcn"))
+        elif item == "network":
+            if not module.has_network:
+                print(f"note: {module.name} has no network yet (firmware/): its 'network' keeps the rate (y = 0)")
+            out.append(rl_env.Controller(f"{module.name}_network", module.name))
+        elif item == "policy":
+            p = policy or module.out / "rl" / run / "policy.mlp"
+            if not p.is_file():
+                raise SystemExit(f"{p} missing: train first (ccml rl {module.name}) or give --policy FILE")
+            out.append(rl_env.Controller("policy", module.name, p.resolve()))
+        elif item == "qat":
+            p = module.out / "rl" / run / "qat" / "policy.mlp"
+            if not p.is_file():
+                raise SystemExit(f"{p} missing: fine-tune first (ccml rl-qat {module.name} --run {run})")
+            out.append(rl_env.Controller("policy_qat", module.name, p.resolve()))
+        elif item.startswith("module:"):
+            other = load(item.split(":", 1)[1])
+            out.append(rl_env.Controller(f"{other.name}_network", other.name))
+        else:
+            raise SystemExit(f"--cc {item}: expected dcqcn, network, policy or module:<name>")
+    return out
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Single-link cases (rdma_rl_link, [[eval.cases]])
+# ------------------------------------------------------------------------------------------------------------------
+def run_cases(module: Module, cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: Path, jobs: int,
+              keep: bool, case_filter: str = "", warmup_us: float = 500.0) -> list[dict[str, Any]]:
+    """Runs every controller on the single-link evaluation cases and measures them.
+
+    Each pair (case, controller) is one rdma_rl_link simulation with samples.csv on, in
+    folder/<case>/<controller>/, in parallel. The metrics (see metrics) skip the first warmup_us.
+
+    Args:
+        module: the module (decision interval for the case durations).
+        cfg: the configuration ([[eval.cases]], [env] for defaults).
+        ctrls: the controllers.
+        folder: where the simulations run.
+        jobs: parallel simulations; 0 = number of CPU cores.
+        keep: keep the folders and draw plots/<case>.png (rate and queue over time, all controllers);
+            otherwise the folder is deleted.
+        case_filter: only cases whose name contains this.
+        warmup_us: start of the measured period (us).
+
+    Returns:
+        One row per (case, controller): case, controller, status and, if the run succeeded, the metrics and
+        base_rtt_us.
+    """
+    cases = [c for c in cfg["eval"]["cases"] if case_filter in c["name"]]
+    jobs = jobs or os.cpu_count() or 1
+    tasks = []
+    for c in cases:
+        spec = rl_env.case_spec(module, c, cfg["env"])
+        for ctrl in ctrls:
+            tasks.append((c["name"], ctrl, spec, folder / c["name"] / ctrl.label))
+
+    def one(task: tuple) -> dict[str, Any]:
+        """Runs one (case, controller) simulation and measures it."""
+        name, ctrl, spec, out = task
+        info = rl_env.run_episode(spec, ctrl, out, log=False, samples=True)
+        res: dict[str, Any] = {"case": name, "controller": ctrl.label, "status": info["status"]}
+        if info["status"] == "ok":
+            res.update(metrics(out, warmup_us * 1000))
+            res["base_rtt_us"] = info["base_rtt_ns"] / 1000
+        return res
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = list(pool.map(one, tasks))
+    if keep:
+        for c in cases:
+            plot_case(c["name"], {ctrl.label: folder / c["name"] / ctrl.label for ctrl in ctrls},
+                      folder / "plots" / f"{c['name']}.png")
+    else:
+        import shutil
+        shutil.rmtree(folder, ignore_errors=True)
+    return results
 
 
 def metrics(folder: Path, warmup_ns: float) -> dict[str, float]:
+    """The metrics of a single-link simulation, from its samples.csv after the warm-up.
+
+    samples.csv has one row per sender and sample time (every 4096 ns): acked bytes so far, sending rate, last RTT,
+    bottleneck queue and rate. The senders' cumulative acked bytes are put on a common time grid; then
+        utilization         delivered bytes / what the bottleneck could deliver (follows capacity changes)
+        throughput_gbps     delivered, all senders
+        queue_delay_us      bottleneck queue / bottleneck rate: mean; queue_delay_p99_us: 99th percentile
+        queue_max_kb        the largest queue
+        rtt_us              mean of the RTT samples
+        jain                Jain's fairness index of the senders' throughputs (senders with traffic only)
+        senders             number of senders
+
+    Args:
+        folder: the simulation's folder.
+        warmup_ns: start of the measured period (ns).
+
+    Returns:
+        The metrics; only utilization and queue_delay_us (NaN) if fewer than two samples follow the warm-up.
+    """
     s = read_samples(folder / "samples.csv")
     times = np.unique(s["time_ns"])
     senders = np.unique(s["sender"]).astype(int)
@@ -87,6 +263,14 @@ def metrics(folder: Path, warmup_ns: float) -> dict[str, float]:
 
 
 def plot_case(case: str, runs: dict[str, Path], out: Path) -> None:
+    """Draws one case for all controllers: the sum of the sending rates (with the bottleneck rate dashed) and the
+    bottleneck queue over time.
+
+    Args:
+        case: the case's name (the title).
+        runs: controller label -> its simulation folder (with samples.csv; missing ones are skipped).
+        out: the PNG file.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -119,67 +303,36 @@ def plot_case(case: str, runs: dict[str, Path], out: Path) -> None:
     plt.close(fig)
 
 
-def run_cases(module: Module, cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: Path, jobs: int,
-              keep: bool, case_filter: str = "", warmup_us: float = 500.0) -> list[dict[str, Any]]:
-    cases = [c for c in cfg["eval"]["cases"] if case_filter in c["name"]]
-    jobs = jobs or os.cpu_count() or 1
-    tasks = []
-    for c in cases:
-        spec = rl_env.case_spec(module, c, cfg["env"])
-        for ctrl in ctrls:
-            tasks.append((c["name"], ctrl, spec, folder / c["name"] / ctrl.label))
-
-    def one(task: tuple) -> dict[str, Any]:
-        name, ctrl, spec, out = task
-        info = rl_env.run_episode(spec, ctrl, out, log=False, samples=True)
-        res: dict[str, Any] = {"case": name, "controller": ctrl.label, "status": info["status"]}
-        if info["status"] == "ok":
-            res.update(metrics(out, warmup_us * 1000))
-            res["base_rtt_us"] = info["base_rtt_ns"] / 1000
-        return res
-
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(one, tasks))
-    if keep:
-        for c in cases:
-            plot_case(c["name"], {ctrl.label: folder / c["name"] / ctrl.label for ctrl in ctrls},
-                      folder / "plots" / f"{c['name']}.png")
-    else:
-        import shutil
-        shutil.rmtree(folder, ignore_errors=True)
-    return results
-
-
-def scenario_metrics(folder: Path) -> dict[str, float]:
-    import pandas as pd
-    fct_files = sorted(folder.glob("fct*.txt"))
-    if not fct_files:
-        return {"flows": 0}
-    f = np.loadtxt(fct_files[0], usecols=(4, 5, 6, 7), ndmin=2)     # size, start ns, fct ns, ideal fct ns
-    res: dict[str, float] = {"flows": int(len(f))}
-    if len(f):
-        slow = f[:, 2] / np.maximum(f[:, 3], 1)
-        span = (f[:, 1] + f[:, 2]).max() - f[:, 1].min()
-        res.update({"fct_slowdown_p50": float(np.percentile(slow, 50)),
-                    "fct_slowdown_p99": float(np.percentile(slow, 99)), "fct_slowdown_mean": float(slow.mean()),
-                    "goodput_gbps": float(f[:, 0].sum() * 8 / max(span, 1))})
-    q_files = sorted(folder.glob("queue*.csv"))
-    if q_files:
-        q = pd.read_csv(q_files[0], usecols=["time_ns", "queue_occupancy"], engine="c")
-        qmax = q.groupby("time_ns")["queue_occupancy"].max().to_numpy(dtype=np.float64) / 1e3
-        if len(qmax):
-            res.update({"queue_mean_kb": float(qmax.mean()), "queue_p99_kb": float(np.percentile(qmax, 99)),
-                        "queue_max_kb": float(qmax.max())})
-    return res
-
-
+# ------------------------------------------------------------------------------------------------------------------
+# Scenarios (rdma_cc, [[eval.scenarios]])
+# ------------------------------------------------------------------------------------------------------------------
 def run_scenarios(cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: Path, jobs: int, keep: bool,
                   case_filter: str = "") -> list[dict[str, Any]]:
+    """Runs every controller on the scenario evaluation cases and measures them.
+
+    Each pair (case, controller) is one rdma_cc scenario run with its logs on, in folder/<case>/<controller>/, in
+    parallel. A row is marked held_out if its scenario or link delay is held out from training. Since the logs list
+    finished flows only, unfinished_vs_best counts how many fewer flows a controller finished than the best one in
+    the same case.
+
+    Args:
+        cfg: the configuration ([[eval.scenarios]], [scenarios]).
+        ctrls: the controllers.
+        folder: where the simulations run.
+        jobs: parallel simulations; 0 = number of CPU cores.
+        keep: keep the simulation folders.
+        case_filter: only cases whose name contains this.
+
+    Returns:
+        One row per (case, controller): kind "scenario", case, scenario, held_out, controller, status, the metrics
+        (see scenario_metrics) and unfinished_vs_best.
+    """
     cases = [c for c in cfg["eval"].get("scenarios", []) if case_filter in c["name"]]
     jobs = jobs or os.cpu_count() or 1
     tasks = [(c, ctrl, folder / c["name"] / ctrl.label) for c in cases for ctrl in ctrls]
 
     def one(task: tuple) -> dict[str, Any]:
+        """Runs one (case, controller) scenario and measures it."""
         case, ctrl, out = task
         spec = rl_env.scenario_case_spec(case)
         info = rl_env.run_episode(spec, ctrl, out, log=False)
@@ -206,34 +359,57 @@ def run_scenarios(cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: P
     return rows
 
 
-def controllers(module: Module, spec: str, policy: Path | None, run: str) -> list[rl_env.Controller]:
-    out = []
-    for item in [s.strip() for s in spec.split(",") if s.strip()]:
-        if item == "dcqcn":
-            out.append(rl_env.Controller("dcqcn"))
-        elif item == "network":
-            if not module.has_network:
-                print(f"note: {module.name} has no network yet (firmware/): its 'network' keeps the rate (y = 0)")
-            out.append(rl_env.Controller(f"{module.name}_network", module.name))
-        elif item == "policy":
-            p = policy or module.out / "rl" / run / "policy.mlp"
-            if not p.is_file():
-                raise SystemExit(f"{p} missing: train first (ccml rl {module.name}) or give --policy FILE")
-            out.append(rl_env.Controller("policy", module.name, p.resolve()))
-        elif item == "qat":
-            p = module.out / "rl" / run / "qat" / "policy.mlp"
-            if not p.is_file():
-                raise SystemExit(f"{p} missing: fine-tune first (ccml rl-qat {module.name} --run {run})")
-            out.append(rl_env.Controller("policy_qat", module.name, p.resolve()))
-        elif item.startswith("module:"):
-            other = load(item.split(":", 1)[1])
-            out.append(rl_env.Controller(f"{other.name}_network", other.name))
-        else:
-            raise SystemExit(f"--cc {item}: expected dcqcn, network, policy or module:<name>")
-    return out
+def scenario_metrics(folder: Path) -> dict[str, float]:
+    """The metrics of an rdma_cc scenario run, from its FCT log and queue log.
+
+        flows               flows in the FCT log, i.e. finished flows
+        fct_slowdown_p50, _p99, _mean
+                            flow completion time / the flow's ideal FCT alone on the network
+        goodput_gbps        bytes of the finished flows / time from the first start to the last completion
+        queue_mean_kb, queue_p99_kb, queue_max_kb
+                            the largest switch queue at each sample time (every 0.5 us), over all ports
+
+    Slowdowns and goodput cover finished flows only.
+
+    Args:
+        folder: the run's folder (fct*.txt, queue*.csv).
+
+    Returns:
+        The metrics; only flows (0) if there is no FCT log; no queue metrics without a queue log.
+    """
+    import pandas as pd
+    fct_files = sorted(folder.glob("fct*.txt"))
+    if not fct_files:
+        return {"flows": 0}
+    f = np.loadtxt(fct_files[0], usecols=(4, 5, 6, 7), ndmin=2)     # size, start ns, fct ns, ideal fct ns
+    res: dict[str, float] = {"flows": int(len(f))}
+    if len(f):
+        slow = f[:, 2] / np.maximum(f[:, 3], 1)
+        span = (f[:, 1] + f[:, 2]).max() - f[:, 1].min()
+        res.update({"fct_slowdown_p50": float(np.percentile(slow, 50)),
+                    "fct_slowdown_p99": float(np.percentile(slow, 99)), "fct_slowdown_mean": float(slow.mean()),
+                    "goodput_gbps": float(f[:, 0].sum() * 8 / max(span, 1))})
+    q_files = sorted(folder.glob("queue*.csv"))
+    if q_files:
+        q = pd.read_csv(q_files[0], usecols=["time_ns", "queue_occupancy"], engine="c")
+        qmax = q.groupby("time_ns")["queue_occupancy"].max().to_numpy(dtype=np.float64) / 1e3
+        if len(qmax):
+            res.update({"queue_mean_kb": float(qmax.mean()), "queue_p99_kb": float(np.percentile(qmax, 99)),
+                        "queue_max_kb": float(qmax.max())})
+    return res
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------------------------------------------
+def read_samples(path: Path) -> dict[str, np.ndarray]:
+    """Reads rdma_rl_link's samples.csv into one float64 array per column."""
+    data = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding=None)
+    return {k: np.atleast_1d(data[k]).astype(np.float64) for k in data.dtype.names}
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Writes result rows to a CSV file; the columns are every key of any row, in order of first appearance."""
     keys: list[str] = []
     for r in rows:
         keys += [k for k in r if k not in keys]
@@ -243,45 +419,8 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         w.writerows(rows)
 
 
-def run(module: Module, args: Any) -> None:
-    cfg = rl_config.override(rl_config.load(module, args.config), args.set)
-    if not cfg["eval"]["cases"] and not cfg["eval"]["scenarios"]:
-        raise SystemExit(f"{cfg['_path']}: no [[eval.cases]] or [[eval.scenarios]]")
-    ctrls = controllers(module, args.cc, args.policy, args.run or "main")
-    if not args.no_build:
-        rl_env.build(scenarios=rl_env.scenarios_of(cfg))
-    folder = module.out / "rl_eval" / (args.name or "latest")
-    folder.mkdir(parents=True, exist_ok=True)
-    what = getattr(args, "only", "") or ""
-    res = [] if what == "scenarios" else run_cases(module, cfg, ctrls, folder / "runs", args.jobs, keep=True,
-                                                    case_filter=args.case, warmup_us=args.warmup_us)
-    sres = [] if what == "cases" else run_scenarios(cfg, ctrls, folder / "scen_runs", args.jobs,
-                                                     keep=args.keep_runs, case_filter=args.case)
-    if sres:
-        _write_csv(folder / "scenarios.csv", sres)
-    if not res:
-        _print_scenarios(sres, folder)
-        return
-    _write_csv(folder / "results.csv", res)
-    # the plots are in runs/plots; move them next to the results
-    (folder / "runs" / "plots").replace(folder / "plots") if (folder / "runs" / "plots").exists() else None
-    if not args.keep_runs:
-        import shutil
-        shutil.rmtree(folder / "runs", ignore_errors=True)
-    print(f"{'case':24s} {'controller':20s} {'util':>6s} {'Gb/s':>7s} {'qdelay':>8s} {'q p99':>8s} "
-          f"{'rtt':>7s} {'jain':>5s}")
-    for r in res:
-        if r["status"] != "ok":
-            print(f"{r['case']:24s} {r['controller']:20s} {r['status']}")
-            continue
-        print(f"{r['case']:24s} {r['controller']:20s} {r['utilization']:6.3f} {r['throughput_gbps']:7.2f} "
-              f"{r['queue_delay_us']:6.2f}us {r['queue_delay_p99_us']:6.2f}us {r['rtt_us']:5.1f}us "
-              f"{r['jain']:5.2f}")
-    print(f"\n{folder / 'results.csv'}, plots in {folder / 'plots'}")
-    _print_scenarios(sres, folder)
-
-
 def _print_scenarios(rows: list[dict[str, Any]], folder: Path) -> None:
+    """Prints the scenario results as a table (held-out cases marked), followed by the path of scenarios.csv."""
     if not rows:
         return
     print(f"\n{'scenario':30s} {'controller':20s} {'slow p50':>8s} {'p99':>7s} {'Gb/s':>7s} {'q mean':>8s} "

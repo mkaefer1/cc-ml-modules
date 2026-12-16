@@ -84,19 +84,19 @@ static const char* const NAMES[N_FEATURES] = {
 // ------------------------------------------------------------------------------------------------
 
 struct State {
-    ap_uint<1>  rtt_seen;           // at least one valid RTT sample
-    ap_uint<32> rtt_fast;           // RTT EWMAs (cycles)
-    ap_uint<32> rtt_slow;
-    ap_uint<32> min_cur;            // base RTT: two-window minimum (cycles)
-    ap_uint<32> min_prev;
-    ap_uint<32> min_window_start;
-    ap_uint<16> ecn_fast;           // EWMAs of the ECN echo, value / 65536
-    ap_uint<16> ecn_alpha;
+    ap_uint<1>  rtt_seen;           // at least one valid RTT sample since INIT (no inference point before)
+    ap_uint<32> rtt_fast;           // fast RTT EWMA, gain 1/4 per RTT sample (cycles)
+    ap_uint<32> rtt_slow;           // slow RTT EWMA, gain 1/32 per RTT sample (cycles)
+    ap_uint<32> min_cur;            // smallest RTT of the current base-RTT window (cycles)
+    ap_uint<32> min_prev;           // smallest RTT of the previous window; base RTT = min(min_prev, min_cur)
+    ap_uint<32> min_window_start;   // timestamp where the current window began (windows of MIN_RTT_WINDOW cycles)
+    ap_uint<16> ecn_fast;           // per-ACK EWMA of the ECN echo, gain 1/8 (value / 65536)
+    ap_uint<16> ecn_alpha;          // per-interval EWMA of ecn_in_interval, gain 1/64 (value / 65536)
     ap_uint<1>  ecn_in_interval;    // ECN echo or CNP since the last inference point
     ap_uint<1>  ecn_seen;           // ECN echo or CNP since INIT
-    ap_uint<32> last_ecn_ts;
-    ap_uint<32> last_infer_ts;      // previous inference point (INIT at first)
-    ap_uint<16> ack_count;          // ACKs since INIT, saturating
+    ap_uint<32> last_ecn_ts;        // timestamp of the last ECN echo or CNP (valid when ecn_seen)
+    ap_uint<32> last_infer_ts;      // timestamp of the previous inference point (INIT at first)
+    ap_uint<16> ack_count;          // ACKs since INIT, saturating at 65535 (counted only, not a feature)
 
     State()
         :rtt_seen(0), rtt_fast(0), rtt_slow(0), min_cur(0), min_prev(0), min_window_start(0), ecn_fast(0),

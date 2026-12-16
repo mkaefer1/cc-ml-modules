@@ -34,6 +34,10 @@ from cc_ml.train.data import Split, labels  # noqa: E402
 if TYPE_CHECKING:
     from cc_ml.module import Module
 
+
+# ------------------------------------------------------------------------------------------------------------------
+# Palette and parameters
+# ------------------------------------------------------------------------------------------------------------------
 # Reference palette (light mode)
 SURFACE = "#fcfcfb"
 TEXT = "#0b0b0b"
@@ -43,31 +47,106 @@ GRID = "#e1e0d9"
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]          # blue, orange, aqua, yellow (fixed order)
 SEQUENTIAL = LinearSegmentedColormap.from_list("blue", ["#eaf2fc", "#2a78d6", "#0d3a78"])
 
+# Length of the zoomed window in flow_example (ms).
 ZOOM_MS = 2.0
+
+# Display names of the splits.
 SPLIT_LABELS = {"train": "train", "val": "validation", "test_scenario": "held-out scenarios",
                 "test_delay": "held-out link delay"}
+
+# The kinds of expert decision (metric suffix, display name), in plot order.
 DECISIONS = [("down", "expert cut"), ("keep", "expert kept"), ("up", "expert raised")]
 
 
-def _style() -> None:
-    plt.rcParams.update({
-        "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
-        "axes.edgecolor": GRID, "axes.labelcolor": TEXT_SECONDARY, "axes.titlecolor": TEXT,
-        "axes.titlesize": 11, "axes.labelsize": 9, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6,
-        "axes.spines.top": False, "axes.spines.right": False, "axes.axisbelow": True,
-        "xtick.color": MUTED, "ytick.color": MUTED, "xtick.labelsize": 8, "ytick.labelsize": 8,
-        "legend.frameon": False, "legend.fontsize": 8, "lines.linewidth": 2, "font.size": 9,
-    })
+# ------------------------------------------------------------------------------------------------------------------
+# ccml plots
+# ------------------------------------------------------------------------------------------------------------------
+def run(module: "Module") -> None:
+    """ccml plots <module>: redraws the plots of the module's last supervised training run.
+
+    Reloads what the run used: its saved configuration (out/<module>/train/train.toml), the dataset's splits, the
+    weights model.pt and the history. Recomputes the predictions and metrics, then draws into
+    out/<module>/train/plots/ (plot_all). Useful after changing a plot, without training again.
+
+    Args:
+        module: the module.
+
+    Raises:
+        FileNotFoundError: if the module has not been trained (no train.toml, model.pt or history.json).
+    """
+    import torch
+
+    from cc_ml.paths import REPO
+    from cc_ml.train.data import load_info, load_splits
+    from cc_ml.train.evaluate import evaluate, predict
+
+    train_dir = module.out / "train"
+    cfg = tomllib.loads((train_dir / "train.toml").read_text())
+    label_clip = (module.action_min, module.action_max)
+    dataset = REPO / cfg["dataset"]
+    splits = load_splits(dataset, cfg["split"], cfg["sampling"]["max_rows_per_scenario"], cfg["seed"], label_clip)
+    model = module.load_py("network").build_export_model()
+    model.load_state_dict(torch.load(train_dir / "model.pt"))
+    preds = {name: predict(model, s.x) for name, s in splits.items()}
+    results = {name: evaluate(model, s, pred=preds[name]) for name, s in splits.items()}
+    history = json.loads((train_dir / "history.json").read_text())
+    features = load_info(dataset)["features"]
+    for path in plot_all(history, splits, preds, results, dataset,
+                         lambda x: predict(model, torch.from_numpy(x)), features, label_clip, train_dir / "plots"):
+        print(f"plot: {path}")
 
 
-def _save(fig: plt.Figure, path: Path) -> Path:
-    fig.tight_layout()
-    fig.savefig(path, dpi=140)
-    plt.close(fig)
-    return path
+# ------------------------------------------------------------------------------------------------------------------
+# All plots of a run
+# ------------------------------------------------------------------------------------------------------------------
+def plot_all(history: list[dict[str, Any]], splits: dict[str, Split], preds: dict[str, np.ndarray],
+             results: dict[str, dict[str, Any]], dataset: Path, predict_fn: Callable[[np.ndarray], np.ndarray],
+             features: list[str], label_clip: tuple[float, float], out: Path) -> list[Path]:
+    """Draws every plot of a training run into a folder (see the module docstring for the list).
+
+    The plots that need the validation split (all except training_curves and errors_by_decision) are skipped
+    without it.
+
+    Args:
+        history: one row per epoch (from training).
+        splits: the dataset's splits.
+        preds: the model's outputs per split.
+        results: the metrics per split (train.evaluate).
+        dataset: the dataset folder (flow_example reads a whole flow from it).
+        predict_fn: the model as a function of float32 features [n, n_features] -> outputs [n].
+        features: the feature names (columns of the dataset).
+        label_clip: the module's action range.
+        out: the folder; created if missing.
+
+    Returns:
+        The written files.
+    """
+    _style()
+    out.mkdir(parents=True, exist_ok=True)
+    paths = [training_curves(history, out / "training_curves.png"),
+             errors_by_decision(results, out / "errors_by_decision.png")]
+    if "val" in splits:
+        paths += [pred_vs_label(splits, preds, out / "pred_vs_label.png"),
+                  cut_depth(splits, preds, out / "cut_depth.png"),
+                  per_scenario(splits, preds, out / "per_scenario.png"),
+                  flow_example(splits, dataset, predict_fn, features, label_clip, out / "flow_example.png")]
+    return paths
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# The plots
+# ------------------------------------------------------------------------------------------------------------------
 def training_curves(history: list[dict[str, Any]], path: Path) -> Path:
+    """Four panels over the epochs: training loss, validation MAE, validation direction accuracy, and validation
+    cut recall and precision. A dotted line marks the start of the export fine-tune, if there was one.
+
+    Args:
+        history: one row per epoch.
+        path: the PNG file.
+
+    Returns:
+        path.
+    """
     epochs = [h["epoch"] + 1 for h in history]
     fig, axes = plt.subplots(2, 2, figsize=(10, 6.5))
     panels = [
@@ -99,6 +178,17 @@ def training_curves(history: list[dict[str, Any]], path: Path) -> Path:
 
 
 def pred_vs_label(splits: dict[str, Split], preds: dict[str, np.ndarray], path: Path) -> Path:
+    """Density of the model's output against the expert's label (hexagonal bins, log color scale), one panel per
+    evaluation split (validation and the held-out splits); points on the diagonal are perfect predictions.
+
+    Args:
+        splits: the splits.
+        preds: the model's outputs per split.
+        path: the PNG file.
+
+    Returns:
+        path.
+    """
     names = [n for n in ("val", "test_scenario", "test_delay") if n in splits]
     fig, axes = plt.subplots(1, len(names), figsize=(4.2 * len(names), 4.2), squeeze=False)
     lim = (-1.05, 0.3)
@@ -120,6 +210,15 @@ def pred_vs_label(splits: dict[str, Split], preds: dict[str, np.ndarray], path: 
 
 
 def errors_by_decision(results: dict[str, dict[str, Any]], path: Path) -> Path:
+    """Bar chart of the mean absolute error per kind of expert decision (cut, keep, raise), one bar per split.
+
+    Args:
+        results: the metrics per split.
+        path: the PNG file.
+
+    Returns:
+        path.
+    """
     names = [n for n in ("train", "val", "test_scenario", "test_delay") if n in results]
     fig, ax = plt.subplots(figsize=(9, 4.2))
     width = 0.8 / len(names)
@@ -138,6 +237,17 @@ def errors_by_decision(results: dict[str, dict[str, Any]], path: Path) -> Path:
 
 
 def cut_depth(splits: dict[str, Split], preds: dict[str, np.ndarray], path: Path) -> Path:
+    """Histograms of y on the validation rows where the expert cut: the expert's label and the model's output. Shows
+    whether the model cuts as deep as DCQCN (-1 = halve the rate).
+
+    Args:
+        splits: the splits (uses validation).
+        preds: the model's outputs per split.
+        path: the PNG file.
+
+    Returns:
+        path.
+    """
     y = splits["val"].y.numpy().reshape(-1)
     down = y < 0
     fig, ax = plt.subplots(figsize=(8, 4))
@@ -153,6 +263,17 @@ def cut_depth(splits: dict[str, Split], preds: dict[str, np.ndarray], path: Path
 
 
 def per_scenario(splits: dict[str, Split], preds: dict[str, np.ndarray], path: Path) -> Path:
+    """Mean absolute error and cut recall per scenario, as horizontal bars sorted by error; validation scenarios and
+    held-out scenarios in two colors.
+
+    Args:
+        splits: the splits (uses validation and held-out scenarios).
+        preds: the model's outputs per split.
+        path: the PNG file.
+
+    Returns:
+        path.
+    """
     rows = []
     for name in ("val", "test_scenario"):
         if name not in splits:
@@ -183,7 +304,24 @@ def per_scenario(splits: dict[str, Split], preds: dict[str, np.ndarray], path: P
 
 def flow_example(splits: dict[str, Split], dataset: Path, predict_fn: Callable[[np.ndarray], np.ndarray],
                  features: list[str], label_clip: tuple[float, float], path: Path) -> Path:
-    """The validation flow with the most expert cuts, with all its inference points (not only the sampled ones)."""
+    """One validation flow over time: the one with the most expert cuts among the sampled rows.
+
+    All its inference points are read from the dataset (not only the sampled ones) and the model is run on them.
+    Panels: the expert's rate over the whole flow (log scale); a zoom into the ZOOM_MS window with the most cuts,
+    showing the expert's rate and where the model would step to (rate x 2^output); and in the same window the
+    expert's labels and the model's outputs.
+
+    Args:
+        splits: the splits (uses validation).
+        dataset: the dataset folder.
+        predict_fn: the model as a function of features -> outputs.
+        features: the feature names.
+        label_clip: the module's action range.
+        path: the PNG file.
+
+    Returns:
+        path.
+    """
     meta = splits["val"].meta.assign(y=splits["val"].y.numpy().reshape(-1))
     cuts = meta[meta["y"] < 0].groupby(["run_id", "flow_num"]).size()
     run_id, flow = cuts.idxmax() if len(cuts) else meta.groupby(["run_id", "flow_num"]).size().idxmax()
@@ -233,40 +371,26 @@ def flow_example(splits: dict[str, Split], dataset: Path, predict_fn: Callable[[
     return _save(fig, path)
 
 
-def plot_all(history: list[dict[str, Any]], splits: dict[str, Split], preds: dict[str, np.ndarray],
-             results: dict[str, dict[str, Any]], dataset: Path, predict_fn: Callable[[np.ndarray], np.ndarray],
-             features: list[str], label_clip: tuple[float, float], out: Path) -> list[Path]:
-    _style()
-    out.mkdir(parents=True, exist_ok=True)
-    paths = [training_curves(history, out / "training_curves.png"),
-             errors_by_decision(results, out / "errors_by_decision.png")]
-    if "val" in splits:
-        paths += [pred_vs_label(splits, preds, out / "pred_vs_label.png"),
-                  cut_depth(splits, preds, out / "cut_depth.png"),
-                  per_scenario(splits, preds, out / "per_scenario.png"),
-                  flow_example(splits, dataset, predict_fn, features, label_clip, out / "flow_example.png")]
-    return paths
+# ------------------------------------------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------------------------------------------
+def _style() -> None:
+    """Sets matplotlib's defaults for all plots: the palette's surfaces and text colors, light grid, no top and right
+    spines, small fonts.
+    """
+    plt.rcParams.update({
+        "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
+        "axes.edgecolor": GRID, "axes.labelcolor": TEXT_SECONDARY, "axes.titlecolor": TEXT,
+        "axes.titlesize": 11, "axes.labelsize": 9, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6,
+        "axes.spines.top": False, "axes.spines.right": False, "axes.axisbelow": True,
+        "xtick.color": MUTED, "ytick.color": MUTED, "xtick.labelsize": 8, "ytick.labelsize": 8,
+        "legend.frameon": False, "legend.fontsize": 8, "lines.linewidth": 2, "font.size": 9,
+    })
 
 
-def run(module: "Module") -> None:
-    """Redraws the plots of the module's last training run."""
-    import torch
-
-    from cc_ml.paths import REPO
-    from cc_ml.train.data import load_info, load_splits
-    from cc_ml.train.evaluate import evaluate, predict
-
-    train_dir = module.out / "train"
-    cfg = tomllib.loads((train_dir / "train.toml").read_text())
-    label_clip = (module.action_min, module.action_max)
-    dataset = REPO / cfg["dataset"]
-    splits = load_splits(dataset, cfg["split"], cfg["sampling"]["max_rows_per_scenario"], cfg["seed"], label_clip)
-    model = module.load_py("network").build_export_model()
-    model.load_state_dict(torch.load(train_dir / "model.pt"))
-    preds = {name: predict(model, s.x) for name, s in splits.items()}
-    results = {name: evaluate(model, s, pred=preds[name]) for name, s in splits.items()}
-    history = json.loads((train_dir / "history.json").read_text())
-    features = load_info(dataset)["features"]
-    for path in plot_all(history, splits, preds, results, dataset,
-                         lambda x: predict(model, torch.from_numpy(x)), features, label_clip, train_dir / "plots"):
-        print(f"plot: {path}")
+def _save(fig: plt.Figure, path: Path) -> Path:
+    """Saves a figure as PNG (140 dpi, tight layout), closes it and returns the path."""
+    fig.tight_layout()
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+    return path

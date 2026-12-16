@@ -32,7 +32,35 @@ from cc_ml.train.evaluate import evaluate, predict, table
 from cc_ml.train.plots import plot_all
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# ccml train
+# ------------------------------------------------------------------------------------------------------------------
 def run(module: Module, config: Path | None) -> None:
+    """ccml train <module>: supervised training (behaviour cloning of DCQCN) of the module's network.
+
+    Steps:
+      1. configuration: modules/<module>/train.toml, or --config; the seed is set for torch and the sampling;
+      2. data: the splits of the dataset (data.load_splits), labels clipped to the module's action range. Training
+         batches carry (x, y, weight, aux); weight is [sampling].cut_weight on rows where the expert cut and 1
+         elsewhere, so the rare cuts count more;
+      3. training: network.build_model() for [train].epochs epochs with the loss of the module's loss.py
+         (build_loss with the [loss] table; called as loss(output, y, x, weight, aux)), evaluated on the validation
+         split after every epoch;
+      4. export form: network.to_export(model), what is converted and runs on the FPGA (e.g. an input BatchNorm
+         folded into the first layer). If it differs from the trained model, its validation error is printed and it
+         is fine-tuned for [train].export_finetune_epochs at export_finetune_lr;
+      5. evaluation of every split (per scenario for the held-out scenarios), printed as a table;
+      6. results in out/<module>/train/: model.pt, metrics.json, history.json, the plots, convert_inputs.npy (up to
+         20000 validation inputs, for ccml convert and check-model) and a copy of the configuration.
+
+    Args:
+        module: the module (its network.py, loss.py, train.toml and action range).
+        config: another training configuration; None: the module's train.toml.
+
+    Raises:
+        KeyError: if the configuration lacks a required key.
+        ValueError: see data.load_splits.
+    """
     config = config or module.dir / "train.toml"
     cfg: dict[str, Any] = tomllib.loads(config.read_text())
     network = module.load_py("network")
@@ -59,7 +87,20 @@ def run(module: Module, config: Path | None) -> None:
     history: list[dict[str, Any]] = []
 
     def make_optimizer(model: torch.nn.Module, lr: float, epochs: int) -> tuple[torch.optim.Optimizer, Any]:
-        """Optimizer and a per-batch learning-rate schedule, from [train] in train.toml."""
+        """The optimizer and a per-batch learning-rate schedule, from [train] in train.toml.
+
+        optimizer: "adam" (default) or "adamw" (with weight_decay, default 0.01). schedule: "step" (default; halves the
+        rate every lr_step_epochs epochs) or "cosine" (linear warm-up over warmup_frac of the steps, then a cosine decay
+        to 0).
+
+        Args:
+            model: the model whose parameters are trained.
+            lr: the peak learning rate.
+            epochs: the number of epochs the schedule spans.
+
+        Returns:
+            (optimizer, scheduler); the scheduler is stepped after every batch.
+        """
         if tc.get("optimizer", "adam") == "adamw":
             opt: torch.optim.Optimizer = torch.optim.AdamW(model.parameters(), lr=lr,
                                                            weight_decay=tc.get("weight_decay", 0.01))
@@ -82,6 +123,17 @@ def run(module: Module, config: Path | None) -> None:
         return opt, torch.optim.lr_scheduler.LambdaLR(opt, factor)
 
     def run_epochs(model: torch.nn.Module, epochs: int, lr: float, phase: str) -> None:
+        """Trains a model for a number of epochs, evaluating on the validation split after each.
+
+        Gradients are clipped to [train].grad_clip if it is set. Every epoch appends a row to the history (epoch, phase,
+        train loss, learning rate, the validation metrics) and prints a line.
+
+        Args:
+            model: the model; trained in place.
+            epochs: number of epochs.
+            lr: peak learning rate (see make_optimizer).
+            phase: label of the epochs in the history ("train" or "export fine-tune"; the plots mark the change).
+        """
         opt, sched = make_optimizer(model, lr, epochs)
         clip = tc.get("grad_clip", 0.0)
         for _ in range(epochs):

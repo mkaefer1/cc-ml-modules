@@ -24,17 +24,88 @@ import sys
 from pathlib import Path
 
 
-def _coyote_arg(p: argparse.ArgumentParser) -> None:
-    env = os.environ.get("CCML_COYOTE")
-    p.add_argument("--coyote", type=Path, default=Path(env) if env else None, required=env is None,
-                   help="path to the Coyote checkout (default: $CCML_COYOTE)")
+# ------------------------------------------------------------------------------------------------------------------
+# ccml: dispatching a command
+# ------------------------------------------------------------------------------------------------------------------
+def main() -> None:
+    """Entry point of the ccml command (pyproject.toml's [project.scripts]): parses the command line and runs the
+    command.
+
+    Each command's code is imported only when that command runs, so `ccml list` or `ccml sweep` do not pay for
+    importing torch, Brevitas or hls4ml. list, sweep and sim work without a module argument; every other command first
+    loads the module (module.load, which exits on an unknown module or an invalid module.toml) and hands it to the
+    command's run().
+
+    Raises:
+        SystemExit: from argparse on invalid options, or from the command (check-hls exits with its testbenches'
+            exit code).
+    """
+    args = _parser().parse_args()
+    cmd = args.command
+    if cmd == "list":
+        _list()
+        return
+    if cmd == "sweep":
+        from cc_ml.datagen import sweep
+        sweep.run(args)
+        return
+    if cmd == "sim":
+        from cc_ml.coyote import sim
+        from cc_ml.module import all_names, load
+        sim.run([load(n) for n in (args.modules or all_names())], args.coyote, args.out, args.set,
+                not args.no_ack_ecn)
+        return
+
+    from cc_ml.module import load
+    module = load(args.module)
+    if cmd == "dataset":
+        from cc_ml.dataset import build
+        build.run(module, args)
+    elif cmd == "train":
+        from cc_ml.train import supervised
+        supervised.run(module, args.config)
+    elif cmd == "rl":
+        from cc_ml.rl import train as rl_train
+        rl_train.run(module, args)
+    elif cmd == "rl-eval":
+        from cc_ml.rl import evaluate as rl_evaluate
+        rl_evaluate.run(module, args)
+    elif cmd == "rl-qat":
+        from cc_ml.rl import train as rl_train
+        rl_train.run_qat(module, args)
+    elif cmd == "rl-export":
+        from cc_ml.rl import export as rl_export
+        rl_export.run(module, args)
+    elif cmd == "plots":
+        from cc_ml.train import plots
+        plots.run(module)
+    elif cmd == "convert":
+        from cc_ml.train import convert
+        convert.run(module, install=not args.no_install, synth=args.synth)
+    elif cmd == "check-model":
+        from cc_ml.train import check_model
+        check_model.run(module, args.coyote)
+    elif cmd == "check-hls":
+        from cc_ml.coyote import check_hls
+        sys.exit(check_hls.run(module, args.coyote))
+    elif cmd == "deploy":
+        from cc_ml.coyote import deploy
+        deploy.run(module, args.coyote)
 
 
-def _module_arg(p: argparse.ArgumentParser) -> None:
-    p.add_argument("module", help="module folder under modules/, e.g. ml_general")
-
-
+# ------------------------------------------------------------------------------------------------------------------
+# Command-line options
+# ------------------------------------------------------------------------------------------------------------------
 def _parser() -> argparse.ArgumentParser:
+    """Builds the argument parser: one subcommand per ccml command with its options.
+
+    The epilog is the command table of this file's docstring, so `ccml --help` lists every command. The defaults
+    shown in each option's help are applied here or, where they depend on the module (rl.toml, train.toml), by the
+    command itself.
+
+    Returns:
+        The parser; parse_args() leaves the subcommand's name in args.command.
+    """
     parser = argparse.ArgumentParser(prog="ccml", description="ML congestion-control modules for Coyote",
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
                                      epilog=__doc__.split("\n\n")[1])
@@ -147,7 +218,38 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------------------------------------------
+def _coyote_arg(p: argparse.ArgumentParser) -> None:
+    """Adds --coyote, the path of the Coyote checkout, to a command that builds against Coyote.
+
+    The default is the environment variable CCML_COYOTE; without it the option is required.
+
+    Args:
+        p: the subcommand's parser.
+    """
+    env = os.environ.get("CCML_COYOTE")
+    p.add_argument("--coyote", type=Path, default=Path(env) if env else None, required=env is None,
+                   help="path to the Coyote checkout (default: $CCML_COYOTE)")
+
+
+def _module_arg(p: argparse.ArgumentParser) -> None:
+    """Adds the positional module argument: a folder name under modules/, e.g. ml_general.
+
+    Args:
+        p: the subcommand's parser.
+    """
+    p.add_argument("module", help="module folder under modules/, e.g. ml_general")
+
+
 def _list() -> None:
+    """ccml list: prints one line per module: Coyote name, module ID, feature set, action range and whether it has a
+    converted network (firmware/).
+
+    Raises:
+        SystemExit: if a module.toml is invalid (see module.load).
+    """
     from cc_ml.module import all_names, load
 
     print(f"{'module':16s} {'coyote':20s} {'id':>3s}  {'features':12s} {'action':14s} network")
@@ -155,60 +257,6 @@ def _list() -> None:
         m = load(name)
         print(f"{m.name:16s} {m.coyote:20s} {m.id:3d}  {m.features:12s} [{m.action_min:g}, {m.action_max:g}]"
               f"{'':5s} {'yes' if m.has_network else 'no'}")
-
-
-def main() -> None:
-    args = _parser().parse_args()
-    cmd = args.command
-    if cmd == "list":
-        _list()
-        return
-    if cmd == "sweep":
-        from cc_ml.datagen import sweep
-        sweep.run(args)
-        return
-    if cmd == "sim":
-        from cc_ml.coyote import sim
-        from cc_ml.module import all_names, load
-        sim.run([load(n) for n in (args.modules or all_names())], args.coyote, args.out, args.set,
-                not args.no_ack_ecn)
-        return
-
-    from cc_ml.module import load
-    module = load(args.module)
-    if cmd == "dataset":
-        from cc_ml.dataset import build
-        build.run(module, args)
-    elif cmd == "train":
-        from cc_ml.train import supervised
-        supervised.run(module, args.config)
-    elif cmd == "rl":
-        from cc_ml.rl import train as rl_train
-        rl_train.run(module, args)
-    elif cmd == "rl-eval":
-        from cc_ml.rl import evaluate as rl_evaluate
-        rl_evaluate.run(module, args)
-    elif cmd == "rl-qat":
-        from cc_ml.rl import train as rl_train
-        rl_train.run_qat(module, args)
-    elif cmd == "rl-export":
-        from cc_ml.rl import export as rl_export
-        rl_export.run(module, args)
-    elif cmd == "plots":
-        from cc_ml.train import plots
-        plots.run(module)
-    elif cmd == "convert":
-        from cc_ml.train import convert
-        convert.run(module, install=not args.no_install, synth=args.synth)
-    elif cmd == "check-model":
-        from cc_ml.train import check_model
-        check_model.run(module, args.coyote)
-    elif cmd == "check-hls":
-        from cc_ml.coyote import check_hls
-        sys.exit(check_hls.run(module, args.coyote))
-    elif cmd == "deploy":
-        from cc_ml.coyote import deploy
-        deploy.run(module, args.coyote)
 
 
 if __name__ == "__main__":

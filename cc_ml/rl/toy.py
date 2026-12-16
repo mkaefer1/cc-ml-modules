@@ -15,17 +15,41 @@ from cc_ml.rl.reward import reward
 from cc_ml.rl.rollout import Episode, Round, context_of
 from cc_ml.rl.transitions import HEAD_DTYPE, Trajectory
 
+
+# ------------------------------------------------------------------------------------------------------------------
+# Parameters
+# ------------------------------------------------------------------------------------------------------------------
+# Decision interval of the toy model in ns (about general_v1's 16384 ns).
 DT_NS = 16384.0
 
 
-def _q(x: np.ndarray) -> np.ndarray:
-    """onto the ap_fixed<16,1> grid"""
-    return np.round(np.clip(x, -1.0, 1.0 - 2**-15) * 2**15) / 2**15
-
-
+# ------------------------------------------------------------------------------------------------------------------
+# A round on the toy model
+# ------------------------------------------------------------------------------------------------------------------
 @torch.no_grad()
 def run_round(policy: GaussianPolicy, specs: list[rl_env.EpisodeSpec], decisions: int, a_min: float, a_max: float,
               wr: dict[str, Any], rng: np.random.Generator, sample: bool = True) -> Round:
+    """Simulates a round on a fluid model of one flow per episode, instead of ns-3 (ccml rl --toy).
+
+    Every episode is one flow on one bottleneck, all episodes stepped together as arrays. Per decision interval:
+    the queue grows by (sending rate - capacity) x interval, ECN marks rise linearly between Kmin and Kmax, the RTT
+    is the base RTT plus the queueing delay, and the sending rate is limited by the window. The features imitate
+    general_v1's (queue, slow queue, RTT trend, ECN, ...) on its ap_fixed<16,1> grid, the actions are applied like
+    the module's rate integrator (clamped to the action range, rate between 10 Mb/s and 100G). It is not a
+    network simulation, but it reacts to the policy the way PPO needs, so it tests the training loop in seconds.
+
+    Args:
+        policy: the policy whose mean decides.
+        specs: one single-link episode per flow (bottleneck, delay, ECN, window and start rate are used).
+        decisions: decisions per episode.
+        a_min, a_max: the module's action range.
+        wr: the [reward] section.
+        rng: random generator of the sampled actions.
+        sample: sample actions around the mean (training); False: take the mean.
+
+    Returns:
+        A Round with one episode and one truncated trajectory per spec, rewarded like ns-3 episodes.
+    """
     n = len(specs)
     cap = np.array([s.bottleneck_gbps * 1e9 for s in specs])
     base = np.array([4 * s.link_delay_us * 1000 + 2 * 4200 * 8 / (s.bottleneck_gbps) for s in specs])  # ns
@@ -83,3 +107,11 @@ def run_round(policy: GaussianPolicy, specs: list[rl_env.EpisodeSpec], decisions
         r, c = reward(tr, link, wr)
         rnd.episodes.append(Episode(s, link, [tr], [r], [c], context_of(link)))
     return rnd
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------------------------------------------
+def _q(x: np.ndarray) -> np.ndarray:
+    """Rounds features onto the ap_fixed<16,1> grid of the hardware: [-1, 1 - 2^-15] in steps of 2^-15."""
+    return np.round(np.clip(x, -1.0, 1.0 - 2**-15) * 2**15) / 2**15

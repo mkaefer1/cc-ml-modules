@@ -15,8 +15,23 @@ from cc_ml.rl.policy import Critic, GaussianPolicy
 from cc_ml.rl.rollout import Round
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# Types
+# ------------------------------------------------------------------------------------------------------------------
 @dataclass
 class Batch:
+    """A round's decisions prepared for the PPO update, as flat tensors (one row per decision).
+
+    Attributes:
+        obs: [N, n_features] the states: the policy's input.
+        cobs: [N, n_critic_inputs] the critic's input: the states plus the episode's context (see critic_input).
+        act: [N] the actions taken.
+        old_logp: [N] log-probability of each action under the policy that took it (the logged mean and the round's
+            sigma); the denominator of PPO's ratio.
+        adv: [N] advantages (GAE), not yet normalized.
+        ret: [N] returns: advantage + value, the critic's targets.
+        old_v: [N] the critic's values when the batch was built.
+    """
     obs: torch.Tensor      # [N, n_features]
     cobs: torch.Tensor     # [N, critic inputs]
     act: torch.Tensor      # [N]
@@ -26,14 +41,32 @@ class Batch:
     old_v: torch.Tensor
 
 
-def critic_input(obs: np.ndarray, ctx: np.ndarray, use_ctx: bool) -> np.ndarray:
-    if not use_ctx:
-        return obs
-    return np.concatenate([obs, np.broadcast_to(ctx, (obs.shape[0], ctx.shape[0]))], axis=1)
-
-
+# ------------------------------------------------------------------------------------------------------------------
+# PPO: advantages and update
+# ------------------------------------------------------------------------------------------------------------------
 @torch.no_grad()
 def build_batch(rnd: Round, critic: Critic, log_std: float, cfg: dict[str, Any], use_ctx: bool) -> Batch:
+    """Computes advantages and returns of a round, and flattens it into a Batch.
+
+    Per trajectory, with V the critic:
+        delta_i = r_i + gamma x V(s_{i+1}) - V(s_i)      V after the last decision: V(last_obs), or 0 if terminal
+        A_i = delta_i + gamma x lambda x A_{i+1}          (generalized advantage estimation, computed backwards)
+        return_i = A_i + V(s_i)
+    gamma (ppo.gamma, 0.99) sets the horizon (about 100 decisions = 1.6 ms), lambda (ppo.lam, 0.95) trades the
+    variance of the advantages against their bias. Runs without gradients.
+
+    The old log-probabilities come from the logged mean mu and the round's sigma, i.e. the policy ns-3 actually ran.
+
+    Args:
+        rnd: the round.
+        critic: the value network.
+        log_std: log of the sigma the round's actions were sampled with.
+        cfg: the [ppo] section (gamma, lam).
+        use_ctx: give the critic the episode context ([policy].critic_context).
+
+    Returns:
+        The Batch.
+    """
     gamma, lam = float(cfg["gamma"]), float(cfg["lam"])
     obs, cobs, act, mu, adv, ret, vals = [], [], [], [], [], [], []
     for ep in rnd.episodes:
@@ -61,6 +94,7 @@ def build_batch(rnd: Round, critic: Critic, log_std: float, cfg: dict[str, Any],
             vals.append(v)
 
     def t(xs: list[np.ndarray]) -> torch.Tensor:
+        """Concatenates per-trajectory arrays into one float32 tensor."""
         return torch.from_numpy(np.ascontiguousarray(np.concatenate(xs).astype(np.float32)))
     a_t, mu_t = t(act), t(mu)
     old_logp = torch.distributions.Normal(mu_t, torch.tensor(log_std).exp()).log_prob(a_t)
@@ -70,6 +104,31 @@ def build_batch(rnd: Round, critic: Critic, log_std: float, cfg: dict[str, Any],
 def update(policy: GaussianPolicy, critic: Critic, opt_pi: torch.optim.Optimizer, opt_v: torch.optim.Optimizer,
            b: Batch, cfg: dict[str, Any], log_std_min: float, critic_only: bool,
            gen: torch.Generator) -> dict[str, float]:
+    """One PPO update of policy and critic on a round's batch.
+
+    ppo.epochs passes over the batch, in random minibatches of ppo.minibatch decisions. Per minibatch:
+      - critic: loss 0.5 x (V(s) - return)^2, scaled by value_coef, its own optimizer step;
+      - policy (unless critic_only): ratio = pi_new(a|s) / pi_old(a|s), clipped surrogate
+        -min(ratio x A, clip(ratio, 1 - clip, 1 + clip) x A), minus entropy x the policy's entropy; then
+        log_std is kept at least log_std_min.
+    Advantages are normalized over the batch. Gradients are clipped to max_grad_norm. If the mean approximate KL of
+    an epoch exceeds target_kl, the remaining epochs are skipped (the policy moved far enough for this data).
+
+    Args:
+        policy: the policy (GaussianPolicy or QuantPolicy); trained in place.
+        critic: the critic; trained in place.
+        opt_pi, opt_v: their optimizers.
+        b: the batch (build_batch).
+        cfg: the [ppo] section.
+        log_std_min: lower bound of log_std ([policy].log_std_min).
+        critic_only: train the critic only (critic warm-up rounds).
+        gen: random generator of the minibatch order (part of the checkpoint, so a resumed run continues the same).
+
+    Returns:
+        Statistics for the log, means over the minibatches: value_loss; policy_loss, entropy, approx_kl and
+        clip_frac (NaN in critic-only rounds); explained_variance of the critic after the update; log_std; and
+        early_stop_epoch (the number of epochs run before the KL stopped the update; 0 if it ran all epochs).
+    """
     n = len(b.act)
     mb = min(int(cfg["minibatch"]), n)
     clip, ent_c, v_c = float(cfg["clip"]), float(cfg["entropy"]), float(cfg["value_coef"])
@@ -121,3 +180,22 @@ def update(policy: GaussianPolicy, critic: Critic, opt_pi: torch.optim.Optimizer
     out["log_std"] = float(policy.log_std.item())
     out["early_stop_epoch"] = stopped
     return out
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------------------------------------------
+def critic_input(obs: np.ndarray, ctx: np.ndarray, use_ctx: bool) -> np.ndarray:
+    """The critic's input: the states, plus the episode's context appended to every row if enabled.
+
+    Args:
+        obs: [T, n_features] states.
+        ctx: the episode's context (rollout.context_of).
+        use_ctx: append it.
+
+    Returns:
+        [T, n_features] or [T, n_features + len(ctx)].
+    """
+    if not use_ctx:
+        return obs
+    return np.concatenate([obs, np.broadcast_to(ctx, (obs.shape[0], ctx.shape[0]))], axis=1)

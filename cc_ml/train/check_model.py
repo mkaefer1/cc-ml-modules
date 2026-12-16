@@ -18,7 +18,26 @@ from cc_ml.coyote.hls_env import make_env
 from cc_ml.module import Module
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# ccml check-model
+# ------------------------------------------------------------------------------------------------------------------
 def run(module: Module, coyote: Path) -> None:
+    """ccml check-model <module>: checks that the module's C++ model computes exactly what PyTorch computes.
+
+    Compiles include/cc_ml/tb_model_main.hpp with the module's model.hpp and hls4ml network (g++ -O2, in
+    out/<module>/check_model/), feeds it the validation inputs out/<module>/train/convert_inputs.npy as raw int16
+    features, and compares its actions with the export form's outputs (model.pt). ccml convert already compares
+    hls4ml's C++ with PyTorch; this also covers the module's side: the feature and action types in model.hpp and how
+    it calls the network. Prints the share of bit-exact rows and the largest difference.
+
+    Args:
+        module: the module; must have a converted network.
+        coyote: the Coyote checkout (for the build environment).
+
+    Raises:
+        SystemExit: if the module has no network, the test does not compile or fails, the inputs are not on the
+            ap_fixed<16,1> grid, or any output differs from PyTorch.
+    """
     out = module.out
     build = out / "check_model"
     env = make_env(module, coyote, build / "include")
