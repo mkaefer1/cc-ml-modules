@@ -10,6 +10,7 @@
     ccml check-hls <module>                            g++ build + testbenches of the shared headers and the module
     ccml rl <module>                                   reinforcement learning (PPO) in ns-3 -> out/<module>/rl/<run>/
     ccml rl-eval <module>                              policy vs network vs DCQCN on rl.toml's cases
+    ccml rl-plots <module>                             training-history plots of an RL run -> <run>/plots/
     ccml rl-export <module>                            trained policy -> the module's quantized actor
     ccml rl-qat <module>                               PPO fine-tuning of that quantized actor (then convert)
     ccml sim [module ...]                              ns-3 build setup of the modules (default all) -> out/sim/
@@ -70,6 +71,9 @@ def main() -> None:
     elif cmd == "rl-eval":
         from cc_ml.rl import evaluate as rl_evaluate
         rl_evaluate.run(module, args)
+    elif cmd == "rl-plots":
+        from cc_ml.rl import plots as rl_plots
+        rl_plots.run(module, args)
     elif cmd == "rl-qat":
         from cc_ml.rl import train as rl_train
         rl_train.run_qat(module, args)
@@ -164,6 +168,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--jobs", type=int, default=0, help="parallel simulations (default: CPU cores)")
     p.add_argument("--keep-runs", action="store_true", help="keep the simulations' outputs")
     p.add_argument("--no-build", action="store_true", help="skip building ns-3")
+
+    p = sub.add_parser("rl-plots", help="plot an RL run's training history (reward, PPO, evaluations)")
+    _module_arg(p)
+    p.add_argument("--run", help="run: out/<module>/rl/<run>/ (default: main)")
+    p.add_argument("--qat", action="store_true", help="the run's quantization-aware fine-tuning (<run>/qat/)")
 
     p = sub.add_parser("rl-export", help="distill the trained policy into the module's quantized actor")
     _module_arg(p)

@@ -22,8 +22,8 @@ cc_ml/                        Python package behind the `ccml` command (shared b
   dataset/                    ccml dataset: replay a sweep through a feature set, labels
   train/                      ccml train / plots / convert / check-model: supervised training, metrics, plots,
                               Brevitas building blocks (quant.py), hls4ml conversion, C++ vs PyTorch check
-  rl/                         ccml rl / rl-eval / rl-export / rl-qat: PPO in ns-3, evaluation, distillation,
-                              quantization-aware fine-tuning
+  rl/                         ccml rl / rl-eval / rl-plots / rl-export / rl-qat: PPO in ns-3, evaluation,
+                              training plots, distillation, quantization-aware fine-tuning
 include/cc_ml/                shared HLS C++, copied into every deployed module
   types.hpp                   feature_t = ap_fixed<16,1>, log2_factor_t = ap_fixed<12,2>
   fixed_math.hpp              Mitchell log2, EWMAs, feature scaling
@@ -72,6 +72,7 @@ uv run ccml check-model ml_general              # module C++ model vs PyTorch, b
 
 # Reinforcement learning (rl_general)
 uv run ccml rl rl_general                       # PPO in ns-3 -> out/rl_general/rl/main/
+uv run ccml rl-plots rl_general                 # training-history plots -> out/rl_general/rl/main/plots/
 uv run ccml rl-eval rl_general                  # policy vs network vs DCQCN -> out/rl_general/rl_eval/latest/
 uv run ccml rl-export rl_general                # float policy -> quantized actor
 uv run ccml rl-qat rl_general                   # quantization-aware PPO fine-tuning (then convert, check, deploy)

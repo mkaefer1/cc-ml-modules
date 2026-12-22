@@ -58,10 +58,12 @@ uv run ccml rl rl_general --resume               # continue after a stop
 uv run ccml rl rl_general --run lat03 --set reward.latency=0.3     # a variant as its own run
 uv run ccml rl rl_general --init bc              # start from the behaviour-cloned actor (ccml train rl_general)
 uv run ccml rl rl_general --toy --rounds 30      # test the loop on a Python link model, no ns-3 (seconds)
+uv run ccml rl-plots rl_general --run lat03      # training-history plots -> out/rl_general/rl/lat03/plots/
+uv run ccml rl-plots rl_general --qat            # the same for the fine-tuning (main/qat/plots/)
 
 uv run ccml train rl_general                     # behaviour cloning: the starting actor (full dataset; cluster)
 uv run ccml rl-eval rl_general                   # policy vs network vs DCQCN on [[eval.cases]] and [[eval.scenarios]]
-uv run ccml rl-eval rl_general --only scenarios  # only the rdma_cc scenarios (held out)
+uv run ccml rl-eval rl_general --only scenarios  # only the rdma_cc scenarios (held out and trained)
 uv run ccml rl-eval rl_general --cc dcqcn,module:ml_general,policy --name compare
 
 uv run ccml rl-export rl_general                 # distill -> out/rl_general/train/model.pt
@@ -110,7 +112,8 @@ trained on and held out. The network sizes are in the module's
 | `rollout.py` | a round: episodes in parallel (threads around processes), rewards, segments of scenario episodes, summary |
 | `ppo.py` | GAE and the clipped-surrogate update |
 | `train.py` | `ccml rl` and `ccml rl-qat`: the shared loop, `log.csv`, TensorBoard (if installed), checkpoints, resume, periodic eval; `install_actor` |
-| `evaluate.py` | `ccml rl-eval`: single-link metrics from `samples.csv` and plots; scenario metrics from FCT and queue logs |
+| `evaluate.py` | `ccml rl-eval`: single-link metrics from `samples.csv` and plots; scenario metrics and plots from the scenario logs |
+| `plots.py` | `ccml rl-plots`: training-history plots from `log.csv`, `eval.csv`, `eval_scenarios.csv` |
 | `export.py` | `ccml rl-export`: distillation into the quantized actor |
 | `toy.py` | a fluid model of a bottleneck, to test the loop without ns-3 |
 
@@ -211,11 +214,26 @@ would otherwise push a good starting policy around with noise.
 | `checkpoint.pt` | policy, critic, optimizers, random states, round: `--resume` |
 | `obs_buffer.npy` | the newest states seen in rollouts (`rl-export` distills on them) |
 | `failures.jsonl` | episodes whose simulation failed, with the last output lines |
+| `plots/` | training-history plots (below), redrawn at every checkpoint and evaluation; `ccml rl-plots` redraws them |
 | `tb/` | TensorBoard logs (`uv run --with tensorboard tensorboard --logdir out/rl_general/rl`) |
 
 What to watch in `log.csv`: **reward** and **episode_return** rising; **explained_variance** of the critic
 towards 0.5–0.9 (near 0 means the advantages are noise); **approx_kl** around 0.005–0.02 (much larger: lower `lr`);
 **log_std** slowly falling (exploration shrinking); **throughput** and **latency** for the trade-off.
+
+### Training-history plots (`plots/`, `ccml rl-plots`)
+
+| File | What | Look for |
+|---|---|---|
+| `training_reward.png` | reward per decision; its terms throughput, latency, ECN and NAK share; the actions (mean ± std, the std includes the exploration noise) | reward rising while the latency term rises too: throughput bought with queueing (raise `reward.latency`) |
+| `training_ppo.png` | approximate KL (with `target_kl`), explained variance, σ, clip fraction, value and policy loss, failed episodes, seconds per round | KL constantly at `target_kl`: `lr` too high; explained variance near 0 after the warm-up: advantages are noise; σ collapsing early: too little exploration |
+| `eval_cases.png` | the periodic evaluation on `[[eval.cases]]`: utilization, mean and p99 queueing delay per case | the best checkpoint (high utilization, no growing queue); cases that get worse |
+| `eval_scenarios.png` | the periodic evaluation on `[[eval.scenarios]]`: median and p99 FCT slowdown, goodput, p99 queue, finished flows per case; held-out cases dashed | a widening gap between trained and held-out cases (overfitting); fewer finished flows (slowdowns then look better than they are) |
+
+Per-round values are noisy, as every round draws other episodes: they are drawn thin, with a moving average over
+about a twentieth of the rounds. Critic-only warm-up rounds are shaded. The evaluation values are comparable
+between evaluations (same cases, deterministic policy). The plots need only the CSV files, so `ccml rl-plots`
+also works on a copy of a run folder, e.g. on a laptop after `rsync` from the cluster.
 
 ## Evaluation (`ccml rl-eval`)
 
@@ -244,11 +262,25 @@ time).
 | `goodput_gbps` | bytes of the finished flows / first start to last completion |
 | `queue_mean_kb`, `queue_p99_kb`, `queue_max_kb` | the largest switch queue at each sample (every 0.5 µs) |
 | `flows`, `unfinished_vs_best` | finished flows (the logs list no others), and how many fewer than the controller that finished most |
+| `stopped_flows` | flows the scenario stopped before they finished (`rdma_dynamic`, `rdma_all_to_all` between phases or waves) |
 
 Slowdowns and goodput cover the finished flows only: compare them only between controllers with the same
-`unfinished_vs_best` (0). Default scenarios of `rl_general`: the held-out `rdma_ml` and `rdma_ml2` (2 µs),
-incast and load phases at the held-out 10 µs, and incast at 2 µs (trained on, as a reference). Output:
+`unfinished_vs_best` (0). Stopped flows appear in the FCT log with size 0 and the time until the stop; they are
+left out, since their "slowdown" (thousands) says nothing about the controller. Default scenarios of
+`rl_general`: the held-out `rdma_ml` and `rdma_ml2` (2 µs), incast and load phases at the held-out 10 µs, and
+every training scenario at 2 µs (a training delay), so trained and held-out behaviour can be compared. Output:
 `scenarios.csv`; `--only scenarios` / `--only cases` runs one part.
+
+Each scenario case also gets two plots in `plots/`, all controllers in each:
+
+- `scenario_<case>.png`, over time: the sum of the sending rates (the decisions), the acknowledged throughput
+  (goodput), the largest switch queue, the mean RTT and the share of ACKs with an ECN echo. Shows standing queues,
+  oscillation and slow ramps.
+- `scenario_<case>_flows.png`: the distribution (CDF) of the flow completion slowdown, slowdown against flow size,
+  and per controller every QP's sending rate over time. Shows unfair or starved flows and which flows suffer.
+
+The scenarios name their logs differently; `read_scenario_logs` recognizes them by their header. The plots need
+the logs only while `rl-eval` runs: the simulation folders are deleted afterwards unless `--keep-runs`.
 
 ## From the float policy to the FPGA
 

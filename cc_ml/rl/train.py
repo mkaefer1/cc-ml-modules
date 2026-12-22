@@ -5,6 +5,8 @@ wiki/rl-training.md.
       config.json            the merged configuration of the run (rl.toml plus --set)
       log.csv                one row per round: rewards, reward terms, PPO statistics, times
       eval.csv               deterministic evaluation of the [eval] cases every eval_every rounds
+      eval_scenarios.csv     the same on the [[eval.scenarios]]
+      plots/                 training-history plots, redrawn at checkpoints and evaluations (ccml rl-plots)
       policy.mlp             the latest policy (the file ns-3 reads), policy_<round>.mlp at checkpoints
       checkpoint.pt          policy, critic, optimizers, round, random state: --resume continues from it
       obs_buffer.npy         the newest states seen in rollouts (ccml rl-export distills on them)
@@ -23,6 +25,7 @@ the actor is installed where ccml convert reads it (out/<module>/train/model.pt)
 """
 import csv
 import json
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -295,6 +298,7 @@ def _loop(module: Module, cfg: dict[str, Any], folder: Path, policy: Any, critic
                         "opt_v": opt_v.state_dict(), "rng": rng.bit_generator.state, "gen": gen.get_state(),
                         "round": rnd_i}, ckpt_path)
             on_checkpoint(rnd_i)
+            _redraw_plots(folder)
         ev_every = int(cfg["run"]["eval_every"])
         has_eval = bool(cfg["eval"]["cases"] or cfg["eval"]["scenarios"])
         if not toy and has_eval and ev_every and ((rnd_i + 1) % ev_every == 0 or last):
@@ -304,6 +308,7 @@ def _loop(module: Module, cfg: dict[str, Any], folder: Path, policy: Any, critic
             for r in res:
                 (slog if r.get("kind") == "scenario" else elog).write({"round": rnd_i, **r})
             print("  eval: " + "  ".join(_eval_line(r) for r in res), flush=True)
+            _redraw_plots(folder)
     write_policy(policy, policy_file)
     rollouts = folder / "rollouts"
     if rollouts.is_dir() and not any(rollouts.iterdir()):
@@ -373,7 +378,6 @@ def _prepare_folder(folder: Path, resume: bool, force: bool) -> bool:
         if not force:
             raise SystemExit(f"{folder} exists: --resume to continue it, --force to start over, --run <name> "
                              "for a new run")
-        import shutil
         shutil.rmtree(folder)
     folder.mkdir(parents=True, exist_ok=True)
     return resume and ckpt.is_file()
@@ -448,8 +452,19 @@ def evaluate(module: Module, cfg: dict[str, Any], policy_file: Path, folder: Pat
     """
     from cc_ml.rl.evaluate import run_cases, run_scenarios
     ctrl = rl_env.Controller("policy", module.name, policy_file, sample=False)
-    return (run_cases(module, cfg, [ctrl], folder / "cases", jobs, keep=False)
+    rows = (run_cases(module, cfg, [ctrl], folder / "cases", jobs, keep=False)
             + run_scenarios(cfg, [ctrl], folder / "scenarios", jobs, keep=False))
+    shutil.rmtree(folder, ignore_errors=True)
+    return rows
+
+
+def _redraw_plots(folder: Path) -> None:
+    """Redraws the run's training-history plots (<run>/plots/, see rl.plots); a failure only prints a warning."""
+    from cc_ml.rl.plots import plot_run
+    try:
+        plot_run(folder)
+    except Exception as e:  # noqa: BLE001 (plots must never stop a training run)
+        print(f"  warning: plots not redrawn: {e}", flush=True)
 
 
 def _eval_line(r: dict[str, Any]) -> str:

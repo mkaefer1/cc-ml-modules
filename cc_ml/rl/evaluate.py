@@ -27,6 +27,7 @@ For [[eval.scenarios]] the metrics come from the scenario's FCT and queue logs (
 """
 import csv
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -70,17 +71,20 @@ def run(module: Module, args: Any) -> None:
     res = [] if what == "scenarios" else run_cases(module, cfg, ctrls, folder / "runs", args.jobs, keep=True,
                                                     case_filter=args.case, warmup_us=args.warmup_us)
     sres = [] if what == "cases" else run_scenarios(cfg, ctrls, folder / "scen_runs", args.jobs,
-                                                     keep=args.keep_runs, case_filter=args.case)
+                                                     keep=args.keep_runs, case_filter=args.case,
+                                                     plots=folder / "plots")
     if sres:
         _write_csv(folder / "scenarios.csv", sres)
     if not res:
         _print_scenarios(sres, folder)
         return
     _write_csv(folder / "results.csv", res)
-    # the plots are in runs/plots; move them next to the results
-    (folder / "runs" / "plots").replace(folder / "plots") if (folder / "runs" / "plots").exists() else None
+    # the case plots are in runs/plots; move them next to the results (plots/ also holds the scenario plots)
+    if (folder / "runs" / "plots").is_dir():
+        (folder / "plots").mkdir(exist_ok=True)
+        for f in (folder / "runs" / "plots").iterdir():
+            f.replace(folder / "plots" / f.name)
     if not args.keep_runs:
-        import shutil
         shutil.rmtree(folder / "runs", ignore_errors=True)
     print(f"{'case':24s} {'controller':20s} {'util':>6s} {'Gb/s':>7s} {'qdelay':>8s} {'q p99':>8s} "
           f"{'rtt':>7s} {'jain':>5s}")
@@ -195,7 +199,6 @@ def run_cases(module: Module, cfg: dict[str, Any], ctrls: list[rl_env.Controller
             plot_case(c["name"], {ctrl.label: folder / c["name"] / ctrl.label for ctrl in ctrls},
                       folder / "plots" / f"{c['name']}.png")
     else:
-        import shutil
         shutil.rmtree(folder, ignore_errors=True)
     return results
 
@@ -307,21 +310,23 @@ def plot_case(case: str, runs: dict[str, Path], out: Path) -> None:
 # Scenarios (rdma_cc, [[eval.scenarios]])
 # ------------------------------------------------------------------------------------------------------------------
 def run_scenarios(cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: Path, jobs: int, keep: bool,
-                  case_filter: str = "") -> list[dict[str, Any]]:
-    """Runs every controller on the scenario evaluation cases and measures them.
+                  case_filter: str = "", plots: Path | None = None) -> list[dict[str, Any]]:
+    """Runs every controller on the scenario evaluation cases, measures them and optionally plots them.
 
     Each pair (case, controller) is one rdma_cc scenario run with its logs on, in folder/<case>/<controller>/, in
     parallel. A row is marked held_out if its scenario or link delay is held out from training. Since the logs list
     finished flows only, unfinished_vs_best counts how many fewer flows a controller finished than the best one in
-    the same case.
+    the same case. With plots, every case gets two figures with all controllers (plot_scenario,
+    plot_scenario_flows): plots/scenario_<case>.png and plots/scenario_<case>_flows.png.
 
     Args:
         cfg: the configuration ([[eval.scenarios]], [scenarios]).
         ctrls: the controllers.
         folder: where the simulations run.
         jobs: parallel simulations; 0 = number of CPU cores.
-        keep: keep the simulation folders.
+        keep: keep the simulation folders (without it the folder is deleted, after plotting if plots is set).
         case_filter: only cases whose name contains this.
+        plots: folder for the plots; None: no plots (training's periodic evaluation).
 
     Returns:
         One row per (case, controller): kind "scenario", case, scenario, held_out, controller, status, the metrics
@@ -343,8 +348,7 @@ def run_scenarios(cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: P
                                "controller": ctrl.label, "status": info["status"]}
         if info["status"] == "ok":
             res.update(scenario_metrics(out))
-        if not keep:
-            import shutil
+        if not keep and plots is None:
             shutil.rmtree(out, ignore_errors=True)
         return res
 
@@ -356,13 +360,28 @@ def run_scenarios(cfg: dict[str, Any], ctrls: list[rl_env.Controller], folder: P
         most = max((int(r.get("flows", 0)) for r in same), default=0)
         for r in same:
             r["unfinished_vs_best"] = most - int(r.get("flows", 0))
+    if plots is not None:
+        for c in cases:
+            runs = {r["controller"]: folder / c["name"] / r["controller"] for r in rows
+                    if r["case"] == c["name"] and r["status"] == "ok"}
+            held = any(r["held_out"] for r in rows if r["case"] == c["name"])
+            title = (f"{c['name']}: {c['scenario']}, link delay {float(c.get('link_delay_us', 2.0)):g} us"
+                     + (" (held out)" if held else " (trained)"))
+            if runs:
+                logs = {label: read_scenario_logs(d) for label, d in runs.items()}
+                plot_scenario(title, logs, plots / f"scenario_{c['name']}.png")
+                plot_scenario_flows(title, logs, plots / f"scenario_{c['name']}_flows.png")
+    if not keep:
+        shutil.rmtree(folder, ignore_errors=True)
     return rows
 
 
 def scenario_metrics(folder: Path) -> dict[str, float]:
     """The metrics of an rdma_cc scenario run, from its FCT log and queue log.
 
-        flows               flows in the FCT log, i.e. finished flows
+        flows               finished flows in the FCT log
+        stopped_flows       flows the scenario stopped before they finished (rdma_dynamic at a phase change): the FCT
+                            log lists them with size 0 and the time until the stop, so they are left out of the rest
         fct_slowdown_p50, _p99, _mean
                             flow completion time / the flow's ideal FCT alone on the network
         goodput_gbps        bytes of the finished flows / time from the first start to the last completion
@@ -379,10 +398,12 @@ def scenario_metrics(folder: Path) -> dict[str, float]:
     """
     import pandas as pd
     fct_files = sorted(folder.glob("fct*.txt"))
-    if not fct_files:
+    if not fct_files or not fct_files[0].stat().st_size:      # no flow finished
         return {"flows": 0}
     f = np.loadtxt(fct_files[0], usecols=(4, 5, 6, 7), ndmin=2)     # size, start ns, fct ns, ideal fct ns
-    res: dict[str, float] = {"flows": int(len(f))}
+    stopped = f[:, 0] == 0
+    res: dict[str, float] = {"flows": int((~stopped).sum()), "stopped_flows": int(stopped.sum())}
+    f = f[~stopped]
     if len(f):
         slow = f[:, 2] / np.maximum(f[:, 3], 1)
         span = (f[:, 1] + f[:, 2]).max() - f[:, 1].min()
@@ -399,6 +420,123 @@ def scenario_metrics(folder: Path) -> dict[str, float]:
     return res
 
 
+def plot_scenario(title: str, logs: dict[str, dict[str, Any]], out: Path, bins: int = 600) -> None:
+    """Draws one scenario case for all controllers over time: what the network did.
+
+    Five panels with a common time axis, one line per controller:
+        sending rate     the sum of all QPs' sending rates (the controllers' decisions)
+        acknowledged     bytes acknowledged per time, as the senders see it (goodput, headers included)
+        queue            the largest switch queue (over all ports) in each time bin
+        RTT              mean RTT of the ACKs in each time bin
+        ECN              share of ACKs with an ECN echo in each time bin
+    Time is cut into `bins` equal bins up to the last event of any controller, so all lines share the bins.
+
+    Args:
+        title: the figure's title (case, scenario, link delay, held out or trained).
+        logs: controller label -> its logs (read_scenario_logs).
+        out: the PNG file; its folder is created.
+        bins: number of time bins.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    span = max([_last_time(lg) for lg in logs.values()] + [1.0])
+    edges = np.linspace(0.0, span, bins + 1)
+    mid_ms = (edges[:-1] + edges[1:]) / 2 / 1e6
+    width_s = (edges[1] - edges[0]) / 1e9
+    fig, axes = plt.subplots(5, 1, figsize=(10, 12), sharex=True)
+    for i, (label, lg) in enumerate(logs.items()):
+        color = f"C{i}"
+        if "rate" in lg:
+            tot = lg["rate"].groupby("time_ns")["rate_bps"].sum()
+            axes[0].plot(mid_ms, _binned(tot.index.to_numpy(np.float64), tot.to_numpy(np.float64), edges, "mean0")
+                         / 1e9, color=color, lw=1, label=label)
+        if "ack_t" in lg:
+            axes[1].plot(mid_ms, _binned(lg["ack_t"], lg["ack_bytes"], edges, "sum") * 8 / width_s / 1e9,
+                         color=color, lw=1)
+        if "q_t" in lg:
+            axes[2].plot(mid_ms, _binned(lg["q_t"], lg["q"], edges, "max") / 1e3, color=color, lw=1)
+        if "rtt_t" in lg:
+            axes[3].plot(mid_ms, _binned(lg["rtt_t"], lg["rtt"], edges, "mean") / 1e3, color=color, lw=1)
+        if "ack_t" in lg:
+            axes[4].plot(mid_ms, _binned(lg["ack_t"], lg["ack_ecn"], edges, "mean"), color=color, lw=1)
+    for ax, ylabel in zip(axes, ["sum of sending rates (Gb/s)", "acknowledged (Gb/s)", "largest switch queue (KB)",
+                                 "mean RTT (us)", "ACKs with ECN echo"]):
+        ax.set_ylabel(ylabel)
+        ax.grid(alpha=0.3)
+    axes[4].set_ylim(-0.02, 1.02)
+    axes[-1].set_xlabel("time (ms)")
+    axes[0].legend(fontsize=8)
+    axes[0].set_title(title)
+    fig.tight_layout()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=110)
+    plt.close(fig)
+
+
+def plot_scenario_flows(title: str, logs: dict[str, dict[str, Any]], out: Path) -> None:
+    """Draws one scenario case per flow, for all controllers: how fair and how fast the flows were.
+
+    Top left: the distribution (CDF) of the flow completion slowdown (FCT / ideal FCT, log scale), one line per
+    controller; the legend gives each controller's number of finished flows (unfinished and stopped flows are
+    missing; stopped ones are counted in the legend).
+    Top right: slowdown against flow size, one point per finished flow: shows whether short or long flows suffer.
+    Bottom: one panel per controller with every QP's sending rate over time (one thin line per QP): oscillations,
+    unfairness and starved flows are visible here.
+
+    Args:
+        title: the figure's title.
+        logs: controller label -> its logs (read_scenario_logs).
+        out: the PNG file; its folder is created.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    k = len(logs)
+    fig = plt.figure(figsize=(max(10.0, 4.5 * k), 8.5))
+    grid = fig.add_gridspec(2, 2 * k)
+    cdf, scatter = fig.add_subplot(grid[0, :k]), fig.add_subplot(grid[0, k:])
+    rate_axes = [fig.add_subplot(grid[1, 2 * i:2 * i + 2]) for i in range(k)]
+    for i, (label, lg) in enumerate(logs.items()):
+        color = f"C{i}"
+        f = lg["fct"]
+        if len(f):
+            slow = np.sort(f[:, 2] / np.maximum(f[:, 3], 1))
+            stopped = f", {lg['stopped']} stopped" if lg["stopped"] else ""
+            cdf.step(slow, np.arange(1, len(slow) + 1) / len(slow), where="post", color=color, lw=1.2,
+                     label=f"{label} ({len(slow)} flows{stopped})")
+            scatter.scatter(f[:, 0], f[:, 2] / np.maximum(f[:, 3], 1), s=10, alpha=0.6, color=color, label=label)
+        else:
+            cdf.plot([], [], color=color, label=f"{label} (0 flows)")
+        ax = rate_axes[i]
+        if "rate" in lg:
+            for _, g in lg["rate"].groupby("qp"):
+                ax.plot(g["time_ns"].to_numpy() / 1e6, g["rate_bps"].to_numpy() / 1e9, lw=0.6, alpha=0.7)
+        ax.set_title(label, fontsize=9)
+        ax.set_xlabel("time (ms)")
+        ax.grid(alpha=0.3)
+    rate_axes[0].set_ylabel("sending rate per QP (Gb/s)")
+    slows = [lg["fct"][:, 2] / np.maximum(lg["fct"][:, 3], 1) for lg in logs.values() if len(lg["fct"])]
+    sizes = [lg["fct"][:, 0] for lg in logs.values() if len(lg["fct"])]
+    _log_if_wide(cdf, "x", slows)
+    cdf.set_xlabel("flow completion slowdown (FCT / ideal FCT)")
+    cdf.set_ylabel("share of finished flows")
+    cdf.legend(fontsize=8)
+    cdf.grid(alpha=0.3)
+    _log_if_wide(scatter, "x", sizes)
+    _log_if_wide(scatter, "y", slows)
+    scatter.set_xlabel("flow size (bytes)")
+    scatter.set_ylabel("slowdown")
+    scatter.grid(alpha=0.3)
+    fig.suptitle(title)
+    fig.tight_layout()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=110)
+    plt.close(fig)
+
+
 # ------------------------------------------------------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------------------------------------------------------
@@ -406,6 +544,96 @@ def read_samples(path: Path) -> dict[str, np.ndarray]:
     """Reads rdma_rl_link's samples.csv into one float64 array per column."""
     data = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding=None)
     return {k: np.atleast_1d(data[k]).astype(np.float64) for k in data.dtype.names}
+
+
+def read_scenario_logs(folder: Path) -> dict[str, Any]:
+    """Reads what the scenario plots need from a scenario run's logs (written with --logs=true).
+
+    Returns:
+        fct: [flows, 4] size (bytes), start (ns), FCT (ns), ideal FCT (ns) of the finished flows (empty if none);
+        stopped: number of flows the scenario stopped (size 0 in the FCT log; see scenario_metrics);
+        rate: the DCQCN-state log's rows (time_ns, rate_bps, qp): every active QP's sending rate every 5 us,
+            whatever the controller; qp numbers the QPs (sender, receiver and flow, as far as the log has them);
+        ack_t, ack_ecn, ack_bytes: time, ECN echo (0/1) and acknowledged packet size of every ACK;
+        rtt_t, rtt: time and RTT (ns) of every ACK with a valid RTT (ns-3 reports the absolute time when it lacks
+            the send time);
+        q_t, q: the largest queue (bytes) over all switch ports at every queue sample time (every 0.5 us).
+        Keys of a missing log are left out.
+
+    The scenarios name their logs differently, so the logs are recognized by their header: the packet log starts
+    with time_ns,sender_id,receiver_id,flow_num,event (as in ccml sweep), the DCQCN-state log has target_rate_bps,
+    the queue log has queue_occupancy. A scenario with a single QP (rdma_one2one) logs no sender and receiver.
+    """
+    import pandas as pd
+
+    logs: dict[str, Any] = {"fct": np.zeros((0, 4)), "stopped": 0}
+    fct = sorted(folder.glob("fct*.txt"))
+    if fct and fct[0].stat().st_size:
+        f = np.loadtxt(fct[0], usecols=(4, 5, 6, 7), ndmin=2)
+        logs.update(fct=f[f[:, 0] > 0], stopped=int((f[:, 0] == 0).sum()))
+    packets, rate, queue = [], [], []
+    for f in sorted(folder.glob("*.csv")):
+        with open(f) as fh:
+            head = fh.readline()
+        if head.startswith("time_ns,sender_id,receiver_id,flow_num,event"):
+            packets.append(f)
+        elif "target_rate_bps" in head:
+            rate.append(f)
+        elif "queue_occupancy" in head:
+            queue.append(f)
+    if rate:
+        r = pd.read_csv(rate[0])
+        keys = [k for k in ("sender_id", "receiver_id", "flow_num") if k in r.columns]
+        r["qp"] = r.groupby(keys).ngroup() if keys else 0
+        logs["rate"] = r[["time_ns", "rate_bps", "qp"]]
+    if packets:
+        # DATA_RX rows carry no size: the ACKs carry the size of the packet they acknowledge
+        d = pd.read_csv(packets[0], usecols=["time_ns", "event", "ecn", "curr_rtt", "pkt_size"],
+                        dtype={"event": "category"})
+        ack = d[d["event"] == "ACK"]
+        t, rtt = ack["time_ns"].to_numpy(np.float64), ack["curr_rtt"].to_numpy(np.float64)
+        ok = (rtt > 0) & (rtt < t)
+        logs.update(ack_t=t, ack_ecn=ack["ecn"].to_numpy(np.float64), ack_bytes=ack["pkt_size"].to_numpy(np.float64),
+                    rtt_t=t[ok], rtt=rtt[ok])
+    if queue:
+        q = pd.read_csv(queue[0], usecols=["time_ns", "queue_occupancy"]).groupby("time_ns")["queue_occupancy"].max()
+        logs.update(q_t=q.index.to_numpy(np.float64), q=q.to_numpy(np.float64))
+    return logs
+
+
+def _last_time(logs: dict[str, Any]) -> float:
+    """The time (ns) of a scenario run's last ACK or rate sample: the end of its traffic (the queue log goes on until
+    the simulation stops)."""
+    ends = [float(logs["ack_t"].max())] if "ack_t" in logs and len(logs["ack_t"]) else []
+    if "rate" in logs and len(logs["rate"]):
+        ends.append(float(logs["rate"]["time_ns"].max()))
+    if not ends and "q_t" in logs and len(logs["q_t"]):
+        ends.append(float(logs["q_t"].max()))
+    return max(ends, default=0.0)
+
+
+def _log_if_wide(ax: Any, axis: str, values: list[np.ndarray]) -> None:
+    """Puts an axis on a log scale if its positive values span more than a factor of 20; a narrower range stays
+    linear (a log axis without a full decade gets unreadable tick labels)."""
+    v = np.concatenate(values) if values else np.zeros(0)
+    v = v[v > 0]
+    if len(v) and v.max() / v.min() > 20:
+        (ax.set_xscale if axis == "x" else ax.set_yscale)("log")
+
+
+def _binned(t: np.ndarray, v: np.ndarray, edges: np.ndarray, how: str) -> np.ndarray:
+    """Aggregates values into time bins: "sum", "max" (NaN in empty bins), "mean" (NaN in empty bins) or "mean0"
+    (0 in empty bins: a rate where nothing was sending)."""
+    n = len(edges) - 1
+    i = np.clip(np.searchsorted(edges, t, side="right") - 1, 0, n - 1)
+    if how == "sum":
+        return np.bincount(i, v, n)
+    if how == "max":
+        out = np.full(n, np.nan)
+        np.fmax.at(out, i, v)
+        return out
+    cnt, tot = np.bincount(i, minlength=n), np.bincount(i, v, n)
+    return np.where(cnt > 0, tot / np.maximum(cnt, 1), 0.0 if how == "mean0" else np.nan)
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -433,4 +661,4 @@ def _print_scenarios(rows: list[dict[str, Any]], folder: Path) -> None:
         print(f"{name:30s} {r['controller']:20s} {r['fct_slowdown_p50']:8.2f} {r['fct_slowdown_p99']:7.2f} "
               f"{r['goodput_gbps']:7.1f} {r.get('queue_mean_kb', float('nan')):6.1f}KB "
               f"{r.get('queue_p99_kb', float('nan')):6.1f}KB {r['flows']:5d} {r['unfinished_vs_best']:6d}")
-    print(f"\n{folder / 'scenarios.csv'}")
+    print(f"\n{folder / 'scenarios.csv'}, plots in {folder / 'plots'} (scenario_<case>.png, scenario_<case>_flows.png)")

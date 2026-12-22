@@ -137,7 +137,8 @@ start_gap_us = 500
 sim_stop_ms = 8.0
 
 # rdma_cc scenarios (ccml rl-eval, and during training): the held-out scenarios, training scenarios at the held-out
-# link delay, and one training scenario as it was trained (reference). ECN as the sweep's first setting.
+# link delay, and every training scenario as it was trained (2 us, a training delay). ECN as the sweep's first
+# setting. rl-eval plots each of them (plots/scenario_<name>.png, plots/scenario_<name>_flows.png).
 [[eval.scenarios]]
 name = "ml_2us"
 scenario = "rdma_ml"
@@ -161,4 +162,44 @@ link_delay_us = 10.0
 [[eval.scenarios]]
 name = "incast_2us"
 scenario = "rdma_many_to_one"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "one2one_2us"
+scenario = "rdma_one2one"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "many2many_2us"
+scenario = "rdma_many2many"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "all_to_all_2us"
+scenario = "rdma_all_to_all"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "rings_2us"
+scenario = "rdma_2rings"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "elephant_mouse_2us"
+scenario = "rdma_elephant_mouse"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "burst_2us"
+scenario = "rdma_synchronized_burst"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "dynamic_2us"
+scenario = "rdma_dynamic"
+link_delay_us = 2.0
+
+[[eval.scenarios]]
+name = "disappear_2us"
+scenario = "rdma_disappear"
 link_delay_us = 2.0

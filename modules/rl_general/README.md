@@ -31,7 +31,8 @@ feature set running.
 uv run ccml sim                                  # once: compile the modules into ns-3
 uv run ccml train rl_general                     # behaviour cloning of DCQCN on the dataset: the starting actor
 uv run ccml rl rl_general                        # PPO -> out/rl_general/rl/main/ (policy.mlp, log.csv, eval.csv)
-uv run ccml rl-eval rl_general                   # policy vs this module's network vs DCQCN, incl. held-out scenarios
+uv run ccml rl-plots rl_general                  # training-history plots -> out/rl_general/rl/main/plots/
+uv run ccml rl-eval rl_general                   # policy vs network vs DCQCN: cases, trained + held-out scenarios, plots
 uv run ccml rl-export rl_general                 # distill the policy into the actor -> out/rl_general/train/model.pt
 uv run ccml rl-qat rl_general                    # PPO fine-tuning of that quantized actor, installs it
 uv run ccml convert rl_general                   # -> firmware/, then check-model, check-hls
