@@ -994,7 +994,9 @@ def get_target_to_build(program_path, ns3_version, build_profile):
         print("Target to build does not exist: %s" % program_path)
         exit(1)
 
-    if "scratch" in program_path:
+    # Only programs under <build>/scratch/ (cc-ml-modules change: testing the absolute path also matched a repository
+    # inside a folder named scratch, e.g. /pub/scratch/..., and every example got a target name that does not exist)
+    if program_name.replace(out_dir, "").startswith(os.sep + "scratch"):
         # Get the path to the program and replace slashes with underlines
         # to get unique targets for CMake, preventing collisions with modules examples
         return program_name.replace(out_dir, "").replace("/", "_")[1:]
